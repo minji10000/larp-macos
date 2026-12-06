@@ -551,6 +551,31 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     Some(structure)
 }
 
+/// Whether every host structure lies in a buffer of its own, of its own size: on a Mac.
+///
+/// Apple's D3DMetal makes the Metal structure of a build as large as what is left of the D3D12
+/// buffer from the build's destination on (D3D12 does not say a destination's size). Where a
+/// structure has a buffer to itself that is its size. In a buffer several share, as the
+/// title's structure memory is (its arena's block, 500 MB, holds thousands) and as a slab is,
+/// every Metal structure then lies over all those behind it: 6,967 of 7,071 alive in one run
+/// lay over part of another, the first, at 0x4000, 524,271,616 bytes (D3DMetal 4.0 beta 3;
+/// `tools/macos/metal-accel.m`). Metal is told a structure owns that memory, so on a Mac a
+/// build or copy of the title's goes into a range of the layer's ([`Lease`]) that is a whole
+/// buffer, made by itself, in place of its destination in the title's block; the title's
+/// address names it as before ([`MAP`]). The GPU faults of host ray tracing there did not end
+/// with it (`docs/macos.md`, 4.12 and 7.1). `LARP_RT_SHARED=1` builds in the title's blocks
+/// and in shared slabs there too.
+fn own_buffers() -> bool {
+    static OWN: OnceLock<bool> = OnceLock::new();
+    *OWN.get_or_init(|| {
+        let own = larp_core::host::on_macos() && std::env::var("LARP_RT_SHARED").as_deref() != Ok("1");
+        if own {
+            tracing::info!("host ray tracing: every structure in a buffer of its own (D3DMetal sizes a structure by what is left of its buffer)");
+        }
+        own
+    })
+}
+
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
@@ -559,8 +584,11 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     let host = host()?;
     // A piece of a heap of ours (`crate::heaps`): a build writes its
     // structure and uses its scratch as it likes, and the decoded inputs and
-    // instance arrays are written before the build reads them.
-    if let Some(made) = crate::heaps::buffer(
+    // instance arrays are written before the build reads them. (Not a
+    // structure's own buffer, [`own_buffers`]: that one is made by itself.)
+    let own = state == D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE && own_buffers();
+    if !own
+        && let Some(made) = crate::heaps::buffer(
         &host.device,
         crate::heaps::Kind::Card,
         crate::hostmem::Pool::RayTracing,
@@ -1321,8 +1349,10 @@ impl Lease {
     /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
     fn take(size: u64) -> Option<Lease> {
         let len = size.max(1).next_multiple_of(256);
+        // (a buffer of its own where a shared one is not to be: [`own_buffers`])
+        let alone = len > SLAB_OWN || own_buffers();
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let found = if alone {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -1330,7 +1360,7 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
+                let whole = if alone { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
@@ -2285,7 +2315,18 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
-        let (resource, gpu) = (block, dest);
+        // (in a buffer of its own where a shared one is not to be: [`own_buffers`])
+        let (resource, gpu, lease) = if own_buffers() {
+            match Lease::take(size) {
+                Some(lease) => (lease.resource.clone(), lease.gpu, Some(Arc::new(lease))),
+                None => {
+                    gone(m, dest);
+                    return;
+                }
+            }
+        } else {
+            (block, dest, None)
+        };
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
         let fits = |s: &Structure| s.range.as_ref().zip(from_range.as_ref()).is_some_and(|(d, f)| d.len >= f.len);
@@ -2338,6 +2379,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
+        if let Some(lease) = &lease {
+            l.hold(Box::new(lease.clone()));
+        }
         put(
             m,
             dest,
@@ -2345,7 +2389,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 resource,
                 gpu,
                 size,
-                lease: None,
+                lease,
                 span,
                 top,
                 updatable,
@@ -3218,8 +3262,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // enough (the console's rehydrate is in place too, at the same address), else into
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
-                Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                Some(block) if !own_buffers() => Some((block.clone(), job.dest, None)),
+                // (An update is in place whatever the standing structure's size: a compacted
+                // one is smaller than a full build of its inputs, and an update needs no more.)
+                _ => match mapped
+                    .filter(|s| s.0 == job.top && s.5.is_some() && (updating || s.2 >= info.ResultDataMaxSizeInBytes))
+                {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -3233,6 +3281,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let Some((resource, gpu, lease)) = placed else {
                 gone(m, job.dest);
                 continue;
+            };
+            // An update writes where its source stands. In a range of its own that is not the
+            // standing structure's (that one had none, or too small a one): a full build.
+            let (flags, inputs, updating) = if own_buffers() && updating && m.get(&job.dest).is_none_or(|s| s.gpu != gpu) {
+                C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                let flags = flags & !0x20;
+                (flags, host_inputs(job.top, flags, job.count, &job.geometries, instance_descs), false)
+            } else {
+                (flags, inputs, updating)
             };
             // In a reserved block the build writes only bytes its span was taken for at the call
             // ([`built`]): an update the structure there no longer takes is a full build here,
