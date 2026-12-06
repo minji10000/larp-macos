@@ -8,6 +8,7 @@ mod agility;
 mod census;
 mod copyback;
 mod heap_events;
+mod heaps;
 mod hooks;
 mod host_name;
 mod hud_virtual;
@@ -28,7 +29,10 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
+/// The process's allocator (`heaps`): under Wine on macOS heaps of the
+/// layer's own picked by thread (`docs/macos.md`, "The layer's memory in
+/// heaps picked by thread"; `LARP_HEAPS` chooses on any host), and on every
+/// other host mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
 /// translation workers and the recording threads from queueing on the
 /// system heap's locks. It replaces no `malloc`: only what goes through
@@ -46,16 +50,24 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// does not promise the memory back.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
-static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static HEAP: heaps::Heaps = heaps::Heaps::new();
 
 /// In diagnostics builds every block of ours is counted on its way to
-/// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
+/// that allocator (`larp_gpu` `copystat`'s memory lines). Only this binary's own
 /// `diagnostics` feature selects it: other binaries and the tests, and a
 /// build that turns on just `larp-gpu/diagnostics` (feature unification
 /// included), leave their allocator uncounted and those counters at zero.
 #[cfg(feature = "diagnostics")]
 #[global_allocator]
-static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+static HEAP: larp_gpu::Counting<heaps::Heaps> = larp_gpu::Counting(heaps::Heaps::new());
+
+/// The allocator behind [`HEAP`], counted or not.
+fn layer_heaps() -> &'static heaps::Heaps {
+    #[cfg(feature = "diagnostics")]
+    return &HEAP.0;
+    #[cfg(not(feature = "diagnostics"))]
+    &HEAP
+}
 
 #[derive(Parser)]
 #[command(

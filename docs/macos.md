@@ -129,6 +129,21 @@ D3D12 does not say how large a build's destination is. D3DMetal makes the Metal 
 
 On a Mac a build or copy of the title's therefore goes into a buffer of the layer's made for it alone, of the size the host asks, and the title's address names it as before (`crates/larp-gpu/src/rt.rs`, `own_buffers`; `LARP_RT_SHARED=1` builds in the title's blocks there too). No structure lies over another then. It did not end the faults of 7.1.
 
+### 4.13 The layer's memory in heaps picked by thread
+
+Rust's allocator on Windows is the process heap. Wine's heap serves blocks up to 32 KB from bins a thread takes without a lock, but every bin refill, every larger block and every resize takes the heap's one critical section. The shader translator allocates in its inner loops (the search for whether two lane conditions can meet, `structure.rs` `meet_in`, keeps every dead end in a set), so on a first start the pipeline workers stood in that lock: of 64 translator threads sampled, 38 were in `RtlEnterCriticalSection` under `RtlAllocateHeap`, `RtlFreeHeap` or `RtlReAllocateHeap`; each worker ran about a third of the time; 16 threads translated more slowly than 12.
+
+Under Wine on macOS the layer therefore allocates from one of 32 heaps of its own, picked by the calling thread's id, and a block remembers its heap in the 16 bytes before it (`apps/larp/src/heaps.rs`; `LARP_HEAPS=process` keeps the process heap, `LARP_HEAPS=striped` asks for the heaps on any host). Every other host is untouched: the choice is made at the first allocation and the calls go to the layer's allocator there, which since upstream's #2100 is mimalloc (`LARP_HEAPS=mimalloc` asks for it on a Mac too; it has per-thread heaps of its own and may do as well or better here, which is not measured yet).
+
+Measured with `larp translate` on the 244 `CS_RaytracingResolve_b1139868` programs of the title's shader archive (`LARP_TRANSLATE_ONLY`, M4 Max, quiet machine):
+
+| | 12 threads | 16 threads |
+|---|---|---|
+| process heap | 123.0 s | 135.8 s |
+| heaps by thread | 57.3 s | 51.5 s |
+
+One thread alone takes the same time either way (16 programs: 19.3 s and 19.4 s).
+
 ## 5. Switches
 
 | Variable | Default | |
@@ -142,6 +157,7 @@ On a Mac a build or copy of the title's therefore goes into a buffer of the laye
 | `D3DM_SUPPORT_DXR` | `0` in `larp.sh` | Apple's switch for host ray tracing: `1` turns it on (the title's lighting as it should be, and the faults of 7.1) |
 | `LARP_LISTS_TOGETHER` | unset | `1` sends a submission's lists in one call (4.11) |
 | `LARP_RT_SHARED` | unset | `1` builds ray-tracing structures in the title's blocks (4.12) |
+| `LARP_HEAPS` | unset | `process` keeps the layer's memory in the process heap, `mimalloc` in the allocator every other host has (4.13) |
 | `LARP_INSERT_LIBRARIES` | unset | libraries of one's own for the title's process (a tracer); `larp.sh` puts them into `DYLD_INSERT_LIBRARIES`, which macOS hands on through no shell |
 | `LARP_SHADER_SAVE_FAILED` | unset | a folder for the title's shader containers that do not translate |
 | `LARP_PADS` | `auto` in `larp.sh` | `hid` has SDL take game pads from IOHID (`SDL_JOYSTICK_MFI=0`), `mfi` leaves them to the GameController framework; unset, `larp.sh` looks and chooses (4.10) |

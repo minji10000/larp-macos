@@ -29,6 +29,9 @@ pub fn run(
     if larp_core::host::on_wine() {
         println!("host           {}", larp_core::host::describe());
     }
+    if crate::layer_heaps().are_striped() {
+        println!("memory         heaps of our own picked by thread, not mimalloc (LARP_HEAPS=mimalloc undoes it)");
+    }
     let build = larp_game::identify(&hash);
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),
