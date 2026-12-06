@@ -16,7 +16,13 @@
 //!       compute passes of chosen length while other queues of the process make the card
 //!       go from one to another: is every one finished, and how long does a list take?
 //!
-//! One case a process for the last three: a fault ends more than the case.
+//!   wine .../order.exe rays <case> <ray> <seconds> <groups>
+//!       ray queries at what a view slot can hold where a structure is expected, at geometry
+//!       and instances as unfilled data leaves them, and with rays D3D12 leaves undefined
+//!       (the cases are listed at the mode, the rays in `rays.hlsl`); needs rays.dxil in
+//!       ORDERTEST_DXIL and D3DM_SUPPORT_DXR=1
+//!
+//! One case a process for the last four: a fault ends more than the case.
 //!
 //! The first: does work on a D3D12 queue see what earlier lists on the same queue wrote?
 //!
@@ -486,6 +492,401 @@ RWByteAddressBuffer result : register(u1);
         }
         // What a read or a store through a null view, or past a view's end, does: D3D12 says a
         // read gives zeros and a store is dropped. `nulls <which> <offset> <read|store>`.
+        // What does a ray query do with what a view slot can hold where the title expects a
+        // structure, with geometry and instances as a title's unfilled data leaves them, and
+        // with rays D3D12 leaves undefined? `rays <case> <ray> <seconds> <groups>`: lists of one
+        // dispatch for some seconds, every thread asking one ray (`rays.hlsl` has the kinds) of
+        // the structure in slot 0 of the heap, which holds:
+        //   valid     a top level of one instance of one triangle (every ray hits)
+        //   empty     a top level of no instances
+        //   null      a null structure view (D3D12: every ray misses)
+        //   masked    a top level whose one instance has mask 0 and no bottom level (the
+        //             layer's instance of a bottom level it has no host structure for)
+        //   nullblas  the same instance with mask 0xFF
+        //   buffer    a raw view of a zeroed buffer, garbage: of a buffer of 0xA5 bytes (what
+        //             a slot read from title memory can hold; D3D12 leaves both undefined)
+        //   stale     a view of a top level whose buffer was released after the view was made
+        //   wild-bottom, inside-bottom, buffer-bottom, gone-bottom
+        //             a top level built over an instance whose bottom level is an address
+        //             nothing lies at, one inside the bottom level, a buffer's that is no
+        //             structure, or that of the bottom level released before (D3D12: undefined)
+        //   written, written-unordered, written-wild, written-gone, written-null
+        //             every list writes the instance on the card (a pass of its own), builds
+        //             the top level over it and asks its rays: the valid bottom level; the
+        //             same with nothing between the pass and the build; by turns the valid one
+        //             and an address nothing lies at, a released bottom level's, none
+        //   released-bottom   the valid one, its bottom level's buffer released after the top
+        //             level was built over it (D3D12: undefined)
+        //   rebuilt-bottom    the valid one, its bottom level built again where it lies, the
+        //             top level not
+        //   churn-bottom, churn-both, churn-both-barriers
+        //             the valid one, and every list builds the bottom level again where it
+        //             lies, then (both) the top level, ahead of its rays; with a UAV barrier
+        //             behind each build (barriers)
+        //   nan-vertices, all-nan-vertices, inf-vertices, huge-vertices, noise-vertices
+        //             the valid one with a third of its 1,024 triangles so (D3D12: a triangle
+        //             whose first x is not a number is inactive)
+        //   nan-transform, zero-transform, inf-transform, huge-transform
+        //             the valid one with its instance placed so
+        if std::env::args().nth(1).as_deref() == Some("rays") {
+            use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN};
+            let arg = |n: usize| std::env::args().nth(n).unwrap_or_default();
+            let case = arg(2);
+            let ray = arg(3);
+            let kind: u32 = ["plain", "nan-origin", "inf-origin", "zero-direction", "tmin-over-tmax", "negative-tmin", "huge", "nan-direction", "inf-tmax", "nan-t", "mixed"]
+                .iter()
+                .position(|k| *k == ray)
+                .expect("a ray: plain, nan-origin, inf-origin, zero-direction, tmin-over-tmax, negative-tmin, huge, nan-direction, inf-tmax, nan-t, mixed") as u32;
+            let seconds: u64 = arg(4).parse().unwrap_or(3);
+            let groups: u32 = arg(5).parse().unwrap_or(64);
+            let folder = std::env::var_os("ORDERTEST_DXIL").expect("ORDERTEST_DXIL: the folder of rays.dxil");
+            let dxil = std::fs::read(std::path::Path::new(&folder).join("rays.dxil")).expect("rays.dxil");
+            let device5: ID3D12Device5 = device.cast().expect("ID3D12Device5");
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            let _ = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, std::ptr::from_mut(&mut options).cast(), size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>() as u32);
+            if options.RaytracingTier.0 < D3D12_RAYTRACING_TIER_1_1.0 {
+                println!("no ray queries on this device (tier {}): D3DM_SUPPORT_DXR=1?", options.RaytracingTier.0);
+                return;
+            }
+            let params = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 8 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 1, RegisterSpace: 0 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC {
+                NumParameters: 3,
+                pParameters: params.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+                ..Default::default()
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            // (the pass that writes an instance description on the card, for the written cases)
+            let written = case.starts_with("written");
+            let writer: Option<ID3D12PipelineState> = written.then(|| {
+                let dxil = std::fs::read(std::path::Path::new(&folder).join("instances.dxil")).expect("instances.dxil");
+                device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                        ..Default::default()
+                    })
+                    .expect("a pipeline")
+            });
+            let upload = |bytes: &[u8]| {
+                let b = buffer(&device, bytes.len().max(64) as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut at = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut at)).unwrap();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), at.cast::<u8>(), bytes.len());
+                b.Unmap(0, None);
+                b
+            };
+            // A structure of `inputs`, built now.
+            let mut build = |inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, gpu: &mut Gpu| {
+                let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                device5.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info);
+                let structure = buffer(&device, info.ResultDataMaxSizeInBytes.max(256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+                let scratch = buffer(&device, info.ScratchDataSizeInBytes.max(256), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let (alloc, list) = gpu.list();
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, None).unwrap();
+                let l4: ID3D12GraphicsCommandList4 = list.cast().expect("ID3D12GraphicsCommandList4");
+                l4.BuildRaytracingAccelerationStructure(
+                    &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
+                        Inputs: *inputs,
+                        SourceAccelerationStructureData: 0,
+                        ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                    },
+                    None,
+                );
+                list.Close().unwrap();
+                gpu.run(&[&list]);
+                gpu.idle();
+                (structure, scratch, info.ResultDataMaxSizeInBytes)
+            };
+            // 1,024 triangles one behind another (the first is the one a plain ray hits); by the
+            // case, a third of them hold what a title's unfilled or deactivated geometry holds.
+            const TRIANGLES: usize = 1024;
+            let mut corners: Vec<f32> = Vec::with_capacity(TRIANGLES * 9);
+            let mut noise = 0x2545_F491u32;
+            for t in 0..TRIANGLES {
+                let z = t as f32 * 0.001;
+                let mut triangle = [0.0, 0.0, z, 1.0, 0.0, z, 0.0, 1.0, z];
+                if t % 3 == 1 {
+                    match case.as_str() {
+                        "nan-vertices" => triangle[0] = f32::NAN,
+                        "all-nan-vertices" => triangle = [f32::NAN; 9],
+                        "huge-vertices" => triangle = [3e38, -3e38, 3e38, -3e38, 3e38, -3e38, 3e38, 3e38, -3e38],
+                        "inf-vertices" => triangle = [f32::INFINITY, 0.0, z, 1.0, f32::NEG_INFINITY, z, 0.0, 1.0, f32::INFINITY],
+                        "noise-vertices" => {
+                            for v in &mut triangle {
+                                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                *v = f32::from_bits(noise);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                corners.extend(triangle);
+            }
+            let vertices = upload(std::slice::from_raw_parts(corners.as_ptr().cast::<u8>(), corners.len() * 4));
+            let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+                Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                    Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                        Transform3x4: 0,
+                        IndexFormat: DXGI_FORMAT_UNKNOWN,
+                        VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                        IndexCount: 0,
+                        VertexCount: (TRIANGLES * 3) as u32,
+                        IndexBuffer: 0,
+                        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vertices.GetGPUVirtualAddress(), StrideInBytes: 12 },
+                    },
+                },
+            };
+            let bottom_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                NumDescs: 1,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
+                ..Default::default()
+            };
+            let (bottom, bottom_scratch, bottom_bytes) = build(&bottom_inputs, &mut gpu);
+            // The one instance: at the origin; its mask and bottom level by the case.
+            let (mask, below) = match case.as_str() {
+                "masked" => (0u32, 0u64),
+                "nullblas" => (0xFF, 0),
+                // An instance whose bottom level is no structure's start: an address nothing
+                // lies at, one inside the bottom level, one of a buffer that is no structure.
+                "wild-bottom" => (0xFF, 0x23b_e6d3_4840),
+                "inside-bottom" => (0xFF, bottom.GetGPUVirtualAddress() + 0x1000),
+                "buffer-bottom" => (0xFF, vertices.GetGPUVirtualAddress()),
+                _ => (0xFF, bottom.GetGPUVirtualAddress()),
+            };
+            // (gone-bottom: the bottom level's buffer is released before the top level is
+            // built over its address)
+            let bottom_at = bottom.GetGPUVirtualAddress();
+            let mut bottom = Some(bottom);
+            if case == "gone-bottom" {
+                bottom = None;
+            }
+            let mut instance = [0u8; 64];
+            let placed = match case.as_str() {
+                "nan-transform" => [f32::NAN; 12],
+                "zero-transform" => [0.0; 12],
+                "inf-transform" => [f32::INFINITY; 12],
+                "huge-transform" => [3e38; 12],
+                _ => [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            };
+            for (i, v) in placed.iter().enumerate() {
+                instance[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            instance[48..52].copy_from_slice(&(mask << 24).to_le_bytes());
+            instance[56..64].copy_from_slice(&below.to_le_bytes());
+            let instances = upload(&instance);
+            let top_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                NumDescs: u32::from(case != "empty"),
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: instances.GetGPUVirtualAddress() },
+                ..Default::default()
+            };
+            let (top, top_scratch, top_bytes) = build(&top_inputs, &mut gpu);
+            // The bottom level after the top level was built over it: released, or built again
+            // where it lies (the top level is not built again, and still names its address).
+            let again = |list: &ID3D12GraphicsCommandList, inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS, to: &ID3D12Resource, scratch: &ID3D12Resource| {
+                let l4: ID3D12GraphicsCommandList4 = list.cast().expect("ID3D12GraphicsCommandList4");
+                l4.BuildRaytracingAccelerationStructure(
+                    &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                        DestAccelerationStructureData: to.GetGPUVirtualAddress(),
+                        Inputs: *inputs,
+                        SourceAccelerationStructureData: 0,
+                        ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+                    },
+                    None,
+                );
+            };
+            let uav_barrier = || D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }) },
+            };
+            match case.as_str() {
+                "released-bottom" => bottom = None,
+                "rebuilt-bottom" => {
+                    let (alloc, list) = gpu.list();
+                    alloc.Reset().unwrap();
+                    list.Reset(&alloc, None).unwrap();
+                    again(&list, &bottom_inputs, bottom.as_ref().unwrap(), &bottom_scratch);
+                    list.Close().unwrap();
+                    gpu.run(&[&list]);
+                    gpu.idle();
+                }
+                _ => {}
+            }
+            // The written cases: every list writes the instance on the card, builds the top
+            // level over what it wrote, and asks its rays. The bottom level it writes is the
+            // valid one, or by turns the valid one and: an address nothing lies at (written-wild),
+            // that of a bottom level built and released (written-gone), none (written-null).
+            let written_into = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let other_below: u64 = match case.as_str() {
+                "written-wild" => 0x23b_e6d3_4840,
+                "written-gone" => {
+                    let (gone, _, _) = build(&bottom_inputs, &mut gpu);
+                    gone.GetGPUVirtualAddress()
+                }
+                "written-null" => 0,
+                _ => bottom_at,
+            };
+            let written_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+                NumDescs: 1,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: written_into.GetGPUVirtualAddress() },
+                ..Default::default()
+            };
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let slot = heap.GetCPUDescriptorHandleForHeapStart();
+            let structure_view = |at: u64| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                Shader4ComponentMapping: 0x1688,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: at } },
+            };
+            let mut kept: Vec<ID3D12Resource> = Vec::new();
+            let mut top = Some(top);
+            match case.as_str() {
+                "null" => device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&structure_view(0)), slot),
+                "buffer" | "garbage" => {
+                    let bytes = vec![if case == "garbage" { 0xA5u8 } else { 0 }; 4096];
+                    let source = upload(&bytes);
+                    let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                        Shader4ComponentMapping: 0x1688,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 1024, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                        },
+                    };
+                    device.CreateShaderResourceView(&source, Some(&raw), slot);
+                    kept.push(source);
+                }
+                _ => {
+                    device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&structure_view(top.as_ref().unwrap().GetGPUVirtualAddress())), slot);
+                    if case == "stale" {
+                        top = None;
+                    }
+                }
+            }
+            let out = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(&device, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let (alloc, list) = gpu.list();
+            let began = std::time::Instant::now();
+            let (mut lists, mut longest) = (0u64, 0.0f64);
+            while began.elapsed().as_secs() < seconds {
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, None).unwrap();
+                // The builds of a frame ahead of its rays, in the same list: the bottom level
+                // where it lies (churn-bottom: the top level stays as first built), then the
+                // top level where it lies (churn-both), with a UAV barrier behind each build
+                // (churn-both-barriers), as D3D12 asks between a build and what reads it.
+                if case.starts_with("churn") {
+                    if let Some(bottom) = &bottom {
+                        again(&list, &bottom_inputs, bottom, &bottom_scratch);
+                    }
+                    if case == "churn-both-barriers" {
+                        list.ResourceBarrier(&[uav_barrier()]);
+                    }
+                    if case != "churn-bottom" {
+                        again(&list, &top_inputs, top.as_ref().unwrap(), &top_scratch);
+                        if case == "churn-both-barriers" {
+                            list.ResourceBarrier(&[uav_barrier()]);
+                        }
+                    }
+                }
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                let below = if lists % 2 == 1 { other_below } else { bottom_at };
+                let constants = [0u32, kind, f32::NAN.to_bits(), f32::INFINITY.to_bits(), below as u32, (below >> 32) as u32, 0xFF, 0];
+                list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(2, written_into.GetGPUVirtualAddress());
+                if let Some(writer) = &writer {
+                    list.SetPipelineState(writer);
+                    list.Dispatch(1, 1, 1);
+                    // (written-unordered: nothing between the pass and the build that reads it)
+                    let ordered = case != "written-unordered";
+                    if ordered {
+                        list.ResourceBarrier(&[transition(&written_into, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                    }
+                    again(&list, &written_inputs, top.as_ref().unwrap(), &top_scratch);
+                    if ordered {
+                        list.ResourceBarrier(&[
+                            transition(&written_into, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                            uav_barrier(),
+                        ]);
+                    }
+                }
+                list.SetPipelineState(&pso);
+                list.Dispatch(groups, 1, 1);
+                list.Close().unwrap();
+                let sent = std::time::Instant::now();
+                gpu.run(&[&list]);
+                gpu.idle();
+                longest = longest.max(sent.elapsed().as_secs_f64() * 1000.0);
+                lists += 1;
+            }
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            list.Close().unwrap();
+            gpu.run(&[&list]);
+            gpu.idle();
+            let mut read = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut read)).unwrap();
+            let read = read.cast::<u32>();
+            let (missed, hit) = (u64::from(*read), u64::from(*read.add(1)));
+            let rays = lists * u64::from(groups) * 64;
+            println!(
+                "{ray} rays at {case} (bottom level {bottom_bytes} bytes, top level {top_bytes}): {lists} lists of {groups} groups in {seconds} s, longest {longest:.1} ms; \
+                 {rays} rays asked, {hit} hit, {missed} missed{}",
+                if hit + missed == rays % (1 << 32) || hit + missed == rays { "" } else { ": NOT EVERY RAY ANSWERED" },
+            );
+            drop((top, kept, bottom, instances, vertices, bottom_scratch, top_scratch));
+            return;
+        }
         if std::env::args().nth(1).as_deref() == Some("nulls") {
             let arg = |n: usize| std::env::args().nth(n).unwrap_or_default();
             let which: u32 = arg(2).parse().unwrap_or(0);
