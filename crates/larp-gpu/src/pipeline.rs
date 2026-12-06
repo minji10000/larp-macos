@@ -215,12 +215,21 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader: does not translate, its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        // `LARP_SHADER_SAVE_FAILED=<dir>`: the containers that do not
+                        // translate, as the title gave them, by hash.
+                        if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE_FAILED") {
+                            let dir = std::path::PathBuf::from(dir);
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::fs::write(dir.join(format!("{}.{}.cdxil", self.hash, self.stage)), &self.container);
+                        }
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader: does not translate, its pipelines' draws are dropped"
+                        )
+                    }
                 }
                 if let Some(e) = larp_shader::emit::live_quads_fell_back() {
                     tracing::debug!(

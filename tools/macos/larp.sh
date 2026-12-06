@@ -63,6 +63,13 @@ if [ "${1:-}" = run ]; then
     # keeps its GPU memory; a second one on top can run the Mac out of it.
     "$(dirname "$WINE")/wineserver" -k 2>/dev/null || true
     "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
+    # Host ray tracing is off unless asked for (D3DM_SUPPORT_DXR=1). With it
+    # the card faults within minutes: a compute program's ray query reads
+    # memory that is not mapped, or the card cannot stop the program, macOS
+    # restarts the GPU, and after a few restarts it ignores what the title
+    # submits (docs/macos.md, 7.1). Without it the title's own lighting
+    # that needs no rays is all there is: interiors are darker.
+    export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
     # The game pads, as Wine's HID bus is to take them (`env.sh`).
     larp_pads >&2
     # Metal compiles on every core while the layer makes its pipelines
@@ -74,6 +81,12 @@ if [ "${1:-}" = run ]; then
     # names (`metal-profile.m`).
     if [ -n "${LARP_METAL_PROFILE:-}" ] && [ -n "$LARP_METAL_PROFILE_SHIM" ]; then
         export DYLD_INSERT_LIBRARIES="$LARP_METAL_PROFILE_SHIM${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
+    fi
+    # Libraries of one's own for the title's process (a tracer, say):
+    # macOS hands DYLD_INSERT_LIBRARIES on through no program of its own,
+    # the shell that runs this script among them, so they are named here.
+    if [ -n "${LARP_INSERT_LIBRARIES:-}" ]; then
+        export DYLD_INSERT_LIBRARIES="$LARP_INSERT_LIBRARIES${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
     fi
     # Keep the Mac and its display awake: macOS throttles a program whose
     # window is hidden by display sleep (App Nap), and a first run compiles
