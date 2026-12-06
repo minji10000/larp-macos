@@ -14,4 +14,9 @@ fn main() {
         .file("d3d12ma/shim.cpp")
         .warnings(false)
         .compile("larp_d3d12ma");
+    // MinGW keeps `IID_IUnknown`, which the allocator names, in libuuid; MSVC links its
+    // uuid.lib without being asked (the macOS cross build, docs/macos.md).
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        println!("cargo:rustc-link-lib=uuid");
+    }
 }

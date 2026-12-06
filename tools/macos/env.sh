@@ -1,0 +1,103 @@
+#!/bin/sh
+# Sourced by the macOS scripts (docs/macos.md); not run by itself. After it:
+#   ROOT      the top of this checkout
+#   TARGET    the Rust target the Windows build is made for
+#   WINE      a Wine with Apple's D3DMetal beside it (CrossOver's, patched)
+#   DXC       the replacement shaders' compiler (`apps/larp/build.rs`)
+# and the environment Wine and Rosetta want. Anything already set wins.
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TARGET=x86_64-pc-windows-gnullvm
+# Homebrew's rustup is keg-only, so another cargo (Homebrew's rust) can come
+# first on PATH, and that one has no Windows standard library.
+export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
+
+# Where everything a run makes goes: outside this checkout, where the layer
+# refuses to write (`.larp-root`).
+LARP_MACOS_HOME="${LARP_MACOS_HOME:-$HOME/Library/Application Support/larp-macos}"
+
+# A Wine that D3DMetal works with: this checkout's own, or the one a
+# VIctory-macOS checkout built (its setup leaves a link in the cache folder).
+if [ -z "${WINE:-}" ]; then
+    for wine in \
+        "$ROOT/target/wine-cx/bin/wine" \
+        "$LARP_MACOS_HOME/wine-cx/bin/wine" \
+        "$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine"; do
+        [ -x "$wine" ] && { WINE="$wine"; break; }
+    done
+fi
+[ -n "${WINE:-}" ] && [ -x "$WINE" ] || {
+    echo "no Wine found: set WINE to the wine binary of a CrossOver Wine build with D3DMetal (docs/macos.md)" >&2
+    exit 1
+}
+WINE_LIB="$(cd "$(dirname "$WINE")/../lib" && pwd)"
+[ -d "$WINE_LIB/external/D3DMetal.framework" ] || {
+    echo "D3DMetal is missing beside $WINE: copy the redist/lib folder of Apple's Game Porting Toolkit over $WINE_LIB" >&2
+    exit 1
+}
+export WINE
+
+# The replacement shaders are compiled with the DXC that D3DMetal ships.
+if [ -z "${DXC:-}" ]; then
+    DXC_LIB="${DXC_LIB:-$WINE_LIB/external/D3DMetal.framework/Versions/A/Resources/libdxcompiler.dylib}"
+    DXC="$ROOT/target/macos/dxc-d3dmetal"
+    if [ ! -x "$DXC" ] || [ "$ROOT/tools/macos/dxc-d3dmetal.cpp" -nt "$DXC" ]; then
+        mkdir -p "$ROOT/target/macos"
+        /usr/bin/clang++ -arch x86_64 -std=c++17 -O2 -o "$DXC" "$ROOT/tools/macos/dxc-d3dmetal.cpp" || {
+            echo "could not build $DXC" >&2
+            exit 1
+        }
+    fi
+    export DXC DXC_LIB
+fi
+
+# The shim that lets Metal compile on every core (`metal-compile.m`), for
+# `larp.sh` to load into the title's process.
+LARP_METAL_SHIM="$ROOT/target/macos/liblarp-metal.dylib"
+if [ ! -f "$LARP_METAL_SHIM" ] || [ "$ROOT/tools/macos/metal-compile.m" -nt "$LARP_METAL_SHIM" ]; then
+    mkdir -p "$ROOT/target/macos"
+    /usr/bin/clang -arch x86_64 -dynamiclib -fobjc-arc -O2 -framework Metal -framework Foundation \
+        -o "$LARP_METAL_SHIM" "$ROOT/tools/macos/metal-compile.m" || LARP_METAL_SHIM=
+fi
+
+# The shim that sums the card's time by Metal pass (`metal-profile.m`), for
+# `larp.sh` to load when LARP_METAL_PROFILE names the report's file.
+LARP_METAL_PROFILE_SHIM="$ROOT/target/macos/liblarp-metal-profile.dylib"
+if [ -n "${LARP_METAL_PROFILE:-}" ] && { [ ! -f "$LARP_METAL_PROFILE_SHIM" ] || [ "$ROOT/tools/macos/metal-profile.m" -nt "$LARP_METAL_PROFILE_SHIM" ]; }; then
+    mkdir -p "$ROOT/target/macos"
+    /usr/bin/clang -arch x86_64 -dynamiclib -fobjc-arc -O2 -framework Metal -framework Foundation \
+        -o "$LARP_METAL_PROFILE_SHIM" "$ROOT/tools/macos/metal-profile.m" || LARP_METAL_PROFILE_SHIM=
+fi
+
+export WINEPREFIX="${WINEPREFIX:-$LARP_MACOS_HOME/wineprefix}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+# No Mono or Gecko prompts in a new prefix, no crash dialog, and D3DMetal's
+# D3D12 and DXGI (Wine's builtins there) rather than any DLL beside the program.
+export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+# Rosetta runs AVX and AVX2 but only says so when asked, and the title checks.
+export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
+# Mach semaphores for Wine's synchronisation in place of wineserver round
+# trips, where this Wine has them (CrossOver's does).
+export WINEMSYNC="${WINEMSYNC:-1}"
+
+# Microsoft's HLSL compiler in place of Wine's, once `get-d3dcompiler.sh` has
+# fetched it: put into the prefix named by WINEPREFIX (made first if it is
+# not there yet) and asked for by name. Called by the scripts once their
+# prefix is chosen. Without the file Wine's own compiler stays, which
+# refuses some of the layer's shaders (docs/macos.md).
+larp_native_d3dcompiler() {
+    dll="$LARP_MACOS_HOME/bin/d3dcompiler_47.dll"
+    [ -f "$dll" ] || {
+        echo "note: no $dll (tools/macos/get-d3dcompiler.sh fetches it): Wine's own HLSL compiler is used" >&2
+        return 0
+    }
+    system="$WINEPREFIX/drive_c/windows/system32"
+    if [ ! -d "$system" ]; then
+        mkdir -p "$(dirname "$WINEPREFIX")"
+        "$WINE" wineboot -i > /dev/null 2>&1 || true
+        "$(dirname "$WINE")/wineserver" -w 2> /dev/null || true
+    fi
+    [ -d "$system" ] || return 0
+    /usr/bin/cmp -s "$dll" "$system/d3dcompiler_47.dll" || cp -f "$dll" "$system/d3dcompiler_47.dll"
+    export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3dcompiler_47=n,b"
+}

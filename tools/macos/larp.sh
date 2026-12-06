@@ -1,0 +1,79 @@
+#!/bin/sh
+# Builds larp for Windows and runs it on macOS under CrossOver Wine with
+# Apple's D3DMetal (docs/macos.md). Arguments go to larp.exe:
+#   tools/macos/larp.sh config
+#   tools/macos/larp.sh run "/path/to/your/title/game_scarlett_master.exe" --execute
+# A path that exists on the Mac is handed on as Wine names it (Z:\...).
+#
+# What a run keeps (the translated shaders, the compiled pipelines, saves and
+# settings) goes under LARP_MACOS_HOME (~/Library/Application Support/larp-macos):
+# the cache in cache/, saves in data/. LARP_CACHE_DIR and LARP_DATA_DIR, as
+# Windows paths, move them.
+#
+# LARP_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs and the
+# debugging switches). LARP_CAFFEINATE=0 lets the Mac sleep during a run.
+# LARP_METAL_PROFILE=<file> writes where the GPU's time goes, by Metal pass.
+set -e
+. "$(dirname "$0")/env.sh"
+cd "$ROOT"
+if [ "${LARP_DIAGNOSTICS:-0}" = 1 ]; then
+    cargo build --quiet --profile diag -p larp --features diagnostics --target "$TARGET"
+    larp="$ROOT/target/$TARGET/diag/larp.exe"
+else
+    cargo build --quiet --release -p larp --target "$TARGET"
+    larp="$ROOT/target/$TARGET/release/larp.exe"
+fi
+
+windows() { printf 'Z:%s' "$1" | tr / '\\'; }
+larp_native_d3dcompiler
+mkdir -p "$LARP_MACOS_HOME/cache" "$LARP_MACOS_HOME/data"
+export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(windows "$LARP_MACOS_HOME/cache")}"
+export LARP_DATA_DIR="${LARP_DATA_DIR:-$(windows "$LARP_MACOS_HOME/data")}"
+# The replacement shaders this build compiled (`apps/larp/build.rs`).
+export LARP_SHADER_REPLACE="${LARP_SHADER_REPLACE:-$(windows "$ROOT/target/shader-replace")}"
+
+# The arguments, with the Mac's paths as Wine names them.
+count=$#
+for arg do
+    case "$arg" in
+        /*) [ -e "$arg" ] && arg="$(windows "$arg")" ;;
+    esac
+    set -- "$@" "$arg"
+done
+shift "$count"
+
+if [ "${1:-}" = run ]; then
+    # The title's output size. Its own is 3840x2160 on Series X, more than
+    # an Apple GPU draws at a playable rate through D3DMetal; 1920x1080 is
+    # where to start from (the sizes build 1.0.2.1 takes are 1280x720,
+    # 1664x936, 1920x1080, 2560x1440 and its own). Set LARP_RESOLUTION to
+    # choose, or LARP_RESOLUTION=title for the title's own.
+    case "${LARP_RESOLUTION:-}" in
+        '') export LARP_RESOLUTION=1920x1080 ;;
+        title) unset LARP_RESOLUTION ;;
+    esac
+    # A title left in the prefix (hung, or its window closed while it ran)
+    # keeps its GPU memory; a second one on top can run the Mac out of it.
+    "$(dirname "$WINE")/wineserver" -k 2>/dev/null || true
+    "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
+    # Metal compiles on every core while the layer makes its pipelines
+    # (`metal-compile.m`; LARP_METAL_COMPILE=off leaves Metal as it is).
+    if [ -n "$LARP_METAL_SHIM" ] && [ "${LARP_METAL_COMPILE:-max}" != off ]; then
+        export DYLD_INSERT_LIBRARIES="$LARP_METAL_SHIM${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
+    fi
+    # The card's time by Metal pass, written to the file LARP_METAL_PROFILE
+    # names (`metal-profile.m`).
+    if [ -n "${LARP_METAL_PROFILE:-}" ] && [ -n "$LARP_METAL_PROFILE_SHIM" ]; then
+        export DYLD_INSERT_LIBRARIES="$LARP_METAL_PROFILE_SHIM${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
+    fi
+    # Keep the Mac and its display awake: macOS throttles a program whose
+    # window is hidden by display sleep (App Nap), and a first run compiles
+    # pipelines for a long while with nobody at the keyboard. caffeinate
+    # watches this process, which becomes Wine: started through caffeinate,
+    # Wine would lose DYLD_INSERT_LIBRARIES, which macOS hands on through no
+    # program of its own.
+    if [ "${LARP_CAFFEINATE:-1}" != 0 ] && [ -x /usr/bin/caffeinate ]; then
+        /usr/bin/caffeinate -dim -w $$ &
+    fi
+fi
+exec "$WINE" "$larp" "$@"
