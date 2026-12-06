@@ -237,9 +237,22 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
-    crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
-    crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
-    crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    // A title the layer has no tables for cannot be played: its streamed
+    // buffers, its pager, its texture levels and its readbacks need them.
+    // `LARP_UNKNOWN_BUILD=1` runs one all the same: for a stand-in title
+    // that uses none of that, to try the loader and the system calls with
+    // no game files (`tools/macos/smoke.sh`).
+    let stand_in = build.is_none() && std::env::var("LARP_UNKNOWN_BUILD").as_deref() == Ok("1");
+    let needed = |installed: Result<(), String>| match installed {
+        Err(e) if stand_in => {
+            tracing::warn!("{e} (LARP_UNKNOWN_BUILD=1: the title runs without)");
+            Ok(())
+        }
+        other => other.map_err(anyhow::Error::msg),
+    };
+    needed(crate::pieces::install(&hash, image.base()))?;
+    needed(crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)))?;
+    needed(crate::mips::install(&hash, image.base()))?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
@@ -264,7 +277,7 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
-    crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    needed(crate::copyback::install(&hash, image.base()))?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]

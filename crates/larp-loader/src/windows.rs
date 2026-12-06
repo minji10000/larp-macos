@@ -84,6 +84,26 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    // Under Rosetta, the stores it cannot resume after a write fault become
+    // plain stores and the zeroing loops plain loops (`crate::rosetta`):
+    // here, so that every image the title brings gets it, and before any
+    // hook reads the image's code.
+    let wanted = crate::rosetta::wanted();
+    if wanted.any() {
+        // SAFETY: just mapped, and no title code has run.
+        let patched = unsafe { crate::rosetta::patch_image(loaded.base(), &loaded.info, wanted) };
+        tracing::info!(image = %loaded.path.display(), "code replaced for Rosetta: {patched}");
+        if !patched.unconfirmed.is_empty() || patched.out_of_reach != 0 {
+            let left: Vec<String> = patched.unconfirmed.iter().map(|rva| format!("{rva:#x}")).collect();
+            tracing::warn!(
+                image = %loaded.path.display(),
+                unconfirmed = left.join(" "),
+                out_of_reach = patched.out_of_reach,
+                "code replaced for Rosetta: some stores left as they are; if Rosetta stops with \"unexpectedly \
+                 need to EmulateForward\", compare its x86_rip with these addresses in the image"
+            );
+        }
+    }
     tracing::debug!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
