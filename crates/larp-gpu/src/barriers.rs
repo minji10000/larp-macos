@@ -1058,6 +1058,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        crate::dispatchstat::barrier(read.kept.len(), read.textures.len());
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
                 list.noted_barrier();

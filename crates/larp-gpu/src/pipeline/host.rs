@@ -929,6 +929,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
+            record_state("mesh", dxil(1), &shaders, &state);
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
@@ -1027,6 +1028,7 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
+        record_state("graphics", dxil(1), &shaders, &state);
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
@@ -1343,6 +1345,52 @@ fn mesh_pipeline(
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+    }
+}
+
+/// `LARP_PIPELINE_STATES=<file>`: a line for every graphics pipeline the
+/// host is asked for, before it is asked: the kind, the pixel shader's
+/// shader hash as two decimal numbers and its length (as Apple's D3DMetal
+/// names a shader in its messages: a pipeline it then fails is found here
+/// by them), the programs, and the graphics state. For telling which
+/// pipelines a host's compiler refuses or dies on, which the host does not
+/// say at creation (docs/macos.md). `stderr` in place of a file puts the
+/// lines (`PIPELINE ...`) on standard error, among the host's own messages:
+/// with one worker, what the host says after a line is about that pipeline.
+fn record_state(kind: &str, pixel: &[u8], shaders: &dyn std::fmt::Debug, state: &str) {
+    use std::io::Write;
+    /// None: standard error.
+    static FILE: std::sync::OnceLock<Option<Option<std::sync::Mutex<std::fs::File>>>> = std::sync::OnceLock::new();
+    let Some(file) = FILE.get_or_init(|| {
+        let path = std::env::var_os("LARP_PIPELINE_STATES").filter(|p| !p.is_empty())?;
+        if path == "stderr" {
+            return Some(None);
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(file) => Some(Some(std::sync::Mutex::new(file))),
+            Err(e) => {
+                tracing::warn!(error = %e, "LARP_PIPELINE_STATES: the file cannot be written, nothing is recorded");
+                None
+            }
+        }
+    }) else {
+        return;
+    };
+    // The container's `HASH` part: flags, then the 16 bytes of the hash.
+    let word = |at: usize| pixel.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let hash = (0..word(28).unwrap_or(0)).find_map(|part| {
+        let at = word(32 + 4 * part)?;
+        (pixel.get(at..at + 4)? == b"HASH").then(|| pixel.get(at + 12..at + 28)).flatten()
+    });
+    let (a, b) = hash.map_or((0, 0), |h| {
+        (u64::from_le_bytes(h[..8].try_into().unwrap()), u64::from_le_bytes(h[8..].try_into().unwrap()))
+    });
+    let line = format!("{kind}\t{a}{b}\t{}\t{shaders:?}\t{state}\n", pixel.len());
+    match file {
+        Some(file) => {
+            let _ = file.lock().unwrap_or_else(|e| e.into_inner()).write_all(line.as_bytes());
+        }
+        None => eprint!("PIPELINE {line}"),
     }
 }
 

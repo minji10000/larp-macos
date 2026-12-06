@@ -1456,11 +1456,22 @@ fn listed() {
         super::manifest::load();
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
+        // `LARP_LISTED_ONLY=graphics|compute`: of the listed pipelines only
+        // those are queued, for a run that looks into what a host's compiler
+        // does with one kind (with `LARP_PRELOAD=1`, one worker and
+        // `LARP_PIPELINE_STATES`; docs/macos.md). Not for play: the others
+        // are then made as the title asks for them.
+        let only = std::env::var("LARP_LISTED_ONLY").ok().map(|v| v.trim().to_ascii_lowercase());
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
+            match only.as_deref() {
+                Some("graphics") if p.graphics.is_none() => return p,
+                Some("compute") if p.graphics.is_some() => return p,
+                _ => {}
+            }
             queue(&p);
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
