@@ -2,7 +2,7 @@
 
 larp is a Windows program. On a Mac it runs as one: the Windows build under **CrossOver's Wine**, its x86-64 code (the title's with it) translated by **Rosetta 2**, and D3D12 provided by Apple's **D3DMetal** on Metal. Nothing of the layer is native macOS code.
 
-> **Status: the title runs and can be played, without its ray-traced lighting.** Build 1.0.2.1 boots, shows its menus, plays its opening scene and its first playable scene, where a run of nine minutes had no GPU error at 28 to 29 fps at 1920x1080 on the Mac below. That is with host ray tracing off, which is how `larp.sh` starts it: interiors are much darker than they should be. With host ray tracing on the picture is right and the GPU faults within minutes, after which macOS ignores what the title submits ([7.1](#71-host-ray-tracing-faults-the-gpu)). One run of seven also stood still when the world started (7.2).
+> **Status: the title runs and can be played, without its ray-traced lighting.** Build 1.0.2.1 boots, shows its menus, plays its opening scene and its first playable scene, where a run of nine minutes had no GPU error at 28 to 29 fps at 1920x1080 on the Mac below. That is with host ray tracing off, which is how `larp.sh` starts it: interiors are much darker than they should be. With host ray tracing on the picture is right and the GPU faults within minutes, after which macOS ignores what the title submits ([7.1](#71-host-ray-tracing-faults-the-gpu)). The world's start is not safe yet either way: of eight runs without host ray tracing, three failed there (7.2).
 
 Measured on: MacBook Pro M4 Max (12 performance + 4 efficiency cores, 40 GPU cores, 128 GB), macOS 27.2.1, CrossOver Wine 26.3 (Wine 11.0), D3DMetal 4.0 beta 3.
 
@@ -203,7 +203,7 @@ With host ray tracing on (`D3DM_SUPPORT_DXR=1`), D3DMetal's log shows command bu
 
 What the system says they are (`/Library/Logs/DiagnosticReports/gpuEvent-wine-*.ips`, one per GPU restart until the day's limit of reports; the kernel log has `IOGPUScheduler::hardware_error_interrupt` for each): of 24 for the title, 16 were `BIF0 page fault`, a read by a compute program at an address nothing of the process lies at (0x12000, 0x100000, 0x23be6d34840, 0x6dbeec00000, ...; 15 of them from one requestor), 4 `MMU interrupt`, and 4 `CDM Kill timeout`: the card could not stop a compute program within about 100 ms (the commits with a hang end 100 to 130 ms after they begin, whatever they hold). The "hang" is not a program that runs long: the work that had not finished when the card gave up was the meshlet culling's indirect dispatches in one commit, the layer's own argument clamp (one group of 64 threads) in another, nothing at all in a third.
 
-Without host ray tracing (`D3DM_SUPPORT_DXR=0`) three runs of the playable scene of 200 to 560 s had no GPU error; a fourth had two page faults while the world loaded and went on. That is why `larp.sh` leaves it off.
+Without host ray tracing (`D3DM_SUPPORT_DXR=0`) no run failed once it was in the playable scene: three of 200 to 560 s had no GPU error there. That is why `larp.sh` leaves it off. (The world's start fails without it too: 7.2.)
 
 What was found on the way, and fixed: the lists of one call are not run in order (4.11), and the structures lay over each other (4.12). Neither ended the faults. What was ruled out, each by a run or a test:
 
@@ -215,9 +215,11 @@ What was found on the way, and fixed: the lists of one call are not run in order
 
 Not looked at yet: updates in place and compactions (D3DMetal compacts into structures as large as their source for some), what a ray query does at an instance whose bottom level was built in the same list, and the 9,000 buffers of 4.12 against one heap of D3DMetal's choosing.
 
-### 7.2 A run stands still when the world starts
+### 7.2 The world's start
 
-One default run of seven stopped when the world's first frames were drawn: the layer waits 20 s for the card (`stall: no frame begun for 20 s`, the relay thread in `CardWait`), with no GPU error in D3DMetal's log, and the title's watchdog ends the run. Not looked into.
+Of eight runs without host ray tracing, three failed between the world's first frame and the playable scene: one stood still at the first frames (the layer waits 20 s for the card, `stall: no frame begun for 20 s` with the relay thread in `CardWait`, no GPU error in D3DMetal's log, then the title's watchdog); one had two hangs 14 s into the opening scene, at a frame of 12,422 draws that took a second, and was ignored from then on; one took two page faults while the world loaded and went on.
+
+Not looked into. One reading of the hangs that fits what 7.1 measured (they end about 100 ms into their commit whatever it holds, the system calls them kill timeouts, and they come where the card is busiest: with ray tracing, and in the frames that load the world) is that the card is asked to stop a compute pass for other work and the pass is too long to stop in time. It was not tested; fewer, longer passes against more, shorter ones would tell.
 
 ### 7.3 Mesh programs over Metal's output limit in any order
 
