@@ -10320,6 +10320,44 @@ impl Host {
         Ok(value)
     }
 
+    /// Runs closed `lists` on host queue `queue`, in their order.
+    ///
+    /// In one call where the host runs the lists of a call one behind the
+    /// other, as every Windows driver does. In a call each on Apple's
+    /// D3DMetal (a Mac): there a list reads a buffer before an earlier list
+    /// of the same call has copied into it, unless a barrier in the reading
+    /// list names the copy (measured, D3DMetal 4.0 beta 3 on Metal 4, where
+    /// passes run side by side unless a barrier orders them: with the copy
+    /// behind a dispatch of its own list, a dispatch and an indirect
+    /// dispatch of the next list read the bytes of the round before in 192
+    /// to 199 of 199 rounds, with no barrier, with the title's barrier from
+    /// compute to execute-indirect and with a UAV barrier alike; across two
+    /// calls never, whatever the lists held; docs/macos.md). Everything the
+    /// layer orders by the queue's order alone is ordered so between lists:
+    /// the uploads and fills ahead of a list, the copies behind it, a
+    /// record the CPU wrote and an indirect execution that runs by it.
+    /// `LARP_LISTS_TOGETHER=1` sends them in one call there too.
+    fn run_lists(&self, queue: usize, lists: &[Option<ID3D12CommandList>]) {
+        static APART: OnceLock<bool> = OnceLock::new();
+        let apart = *APART.get_or_init(|| {
+            let apart = larp_core::host::on_macos() && std::env::var("LARP_LISTS_TOGETHER").as_deref() != Ok("1");
+            if apart {
+                tracing::info!("host lists: each sent in a call of its own (D3DMetal orders lists only across calls)");
+            }
+            apart
+        });
+        // SAFETY: closed lists and our queue.
+        unsafe {
+            if apart && lists.len() > 1 {
+                for list in lists {
+                    self.queues[queue].ExecuteCommandLists(std::slice::from_ref(list));
+                }
+            } else {
+                self.queues[queue].ExecuteCommandLists(lists);
+            }
+        }
+    }
+
     /// Sends a submission's `lists` to host queue `queue` and signals its
     /// fence behind them: the value. Counted as sent beside the other
     /// queue's work where that queue has work the card may still run that
@@ -10334,8 +10372,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            self.run_lists(queue, lists);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10369,8 +10406,7 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            self.run_lists(queue, &lists[start..end]);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;

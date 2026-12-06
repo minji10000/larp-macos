@@ -1,0 +1,635 @@
+//! What Apple's D3DMetal does where D3D12 leaves a host to itself, or where the layer rests on
+//! what Windows drivers do (docs/macos.md, 4.11 and 7.1). Built for Windows and run under Wine:
+//!
+//!   cd tools/macos/probes/order && cargo build --target x86_64-pc-windows-gnullvm
+//!   wine target/x86_64-pc-windows-gnullvm/debug/order.exe [rounds] [groups]
+//!       lists of one call and of two: does the second read what the first copied?
+//!   wine .../order.exe [rounds] [groups] queues
+//!       the same across two queues, with and without a wait for the first's fence
+//!   wine .../order.exe nulls <0|1> <byte> <read|store>
+//!       a read or store through a view of 4096 bytes (0) or a null view (1), in a table
+//!   wine .../order.exe rootview <valid|null> <byte> <read|store>
+//!       the same through a root view; ORDERTEST_DXIL=<folder> takes probe.dxil and put.dxil
+//!       (the two programs of `ROOTS` compiled to DXIL) in place of DXBC
+//!
+//! One case a process for the last two: a fault ends more than the case.
+//!
+//! The first: does work on a D3D12 queue see what earlier lists on the same queue wrote?
+//!
+//! Each round: list A copies a record the CPU just wrote (upload buffer) into a buffer on the
+//! card, behind a heavy dispatch of its own (so the copy comes late); list B, submitted after
+//! it, reads that buffer: a dispatch copies its first word out, and an indirect dispatch runs
+//! as many groups as it says (each adds one to a counter). Everything else is waited for with
+//! the queue idle, so the only order in question is A's copy before B's reads.
+//! D3D12 promises it across `ExecuteCommandLists` calls with no barrier at all.
+use std::mem::ManuallyDrop;
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+use windows::core::{Interface, PCSTR, s};
+
+const SOURCE: &str = r#"
+StructuredBuffer<uint> src : register(t0);
+RWStructuredBuffer<uint> dst : register(u0);
+[numthreads(1, 1, 1)] void copy(uint3 id : SV_DispatchThreadID) { dst[0] = src[0]; }
+[numthreads(1, 1, 1)] void count(uint3 id : SV_DispatchThreadID) { uint was; InterlockedAdd(dst[1], 1u, was); }
+[numthreads(64, 1, 1)] void heavy(uint3 id : SV_DispatchThreadID) {
+    uint x = id.x;
+    for (uint i = 0; i < 2048u; i++) x = x * 1664525u + 1013904223u;
+    dst[16 + (id.x & 1023u)] = x;
+}
+"#;
+
+unsafe fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: if heap == D3D12_HEAP_TYPE_DEFAULT { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+        ..Default::default()
+    };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.expect("a buffer");
+    r.unwrap()
+}
+
+unsafe fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(r) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: from,
+                StateAfter: to,
+            }),
+        },
+    }
+}
+
+unsafe fn compile(device: &ID3D12Device, root: &ID3D12RootSignature, entry: PCSTR) -> ID3D12PipelineState {
+    let mut code = None;
+    let mut errors = None;
+    let done = unsafe { D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("order"), None, None, entry, s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors)) };
+    if let Err(e) = done {
+        let text = errors.map(|b: ID3DBlob| unsafe { String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned() });
+        panic!("the shader did not compile: {e} {text:?}");
+    }
+    let code: ID3DBlob = code.unwrap();
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+            ..Default::default()
+        })
+    }
+    .expect("a pipeline")
+}
+
+struct Gpu {
+    device: ID3D12Device,
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    signalled: u64,
+}
+
+impl Gpu {
+    unsafe fn list(&self) -> (ID3D12CommandAllocator, ID3D12GraphicsCommandList) {
+        let allocator: ID3D12CommandAllocator = unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList = unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }.unwrap();
+        unsafe { list.Close() }.unwrap();
+        (allocator, list)
+    }
+    unsafe fn run(&self, lists: &[&ID3D12GraphicsCommandList]) {
+        let lists: Vec<Option<ID3D12CommandList>> = lists.iter().map(|l| Some(l.cast().unwrap())).collect();
+        unsafe { self.queue.ExecuteCommandLists(&lists) };
+    }
+    unsafe fn idle(&mut self) {
+        self.signalled += 1;
+        unsafe { self.queue.Signal(&self.fence, self.signalled) }.unwrap();
+        while unsafe { self.fence.GetCompletedValue() } < self.signalled {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// What list B records ahead of its reads.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Barrier {
+    None,
+    /// The title's: compute before, compute and execute-indirect after.
+    ComputeToIndirect,
+    /// Everything before, everything after.
+    Full,
+    /// Copies before, compute and execute-indirect after.
+    CopyToIndirect,
+    /// A legacy UAV barrier naming no resource.
+    LegacyUav,
+}
+
+fn main() {
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+        let device = device.unwrap();
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        let mut gpu = Gpu { device: device.clone(), queue, fence, signalled: 0 };
+
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+        let blob = blob.unwrap();
+        let root: ID3D12RootSignature =
+            device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+        let copy = compile(&device, &root, s!("copy"));
+        let count = compile(&device, &root, s!("count"));
+        let heavy = compile(&device, &root, s!("heavy"));
+        let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        device
+            .CreateCommandSignature(
+                &D3D12_COMMAND_SIGNATURE_DESC { ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &argument, NodeMask: 0 },
+                None::<&ID3D12RootSignature>,
+                &mut signature,
+            )
+            .expect("a command signature");
+        let signature = signature.unwrap();
+
+        let upload = buffer(&device, 4096, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let record = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+        let scrap = buffer(&device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let out = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let back = buffer(&device, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let mut written = std::ptr::null_mut();
+        upload.Map(0, None, Some(&mut written)).unwrap();
+        let written = written.cast::<u32>();
+        let mut read = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut read)).unwrap();
+        let read = read.cast::<u32>();
+
+        // A small render target: a clear of it in list B puts a render pass ahead of B's reads.
+        let target = {
+            let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut r).expect("a target");
+            r.unwrap()
+        };
+        let views: ID3D12DescriptorHeap = device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+            .unwrap();
+        let view = views.GetCPUDescriptorHandleForHeapStart();
+        device.CreateRenderTargetView(&target, None, view);
+        let (alloc_a, a) = gpu.list();
+        let (alloc_b, b) = gpu.list();
+        let (alloc_c, c) = gpu.list();
+        let b7: ID3D12GraphicsCommandList7 = b.cast().expect("enhanced barriers");
+        let rounds: u32 = std::env::args().nth(1).and_then(|v| v.parse().ok()).unwrap_or(300);
+        let heavy_groups: u32 = std::env::args().nth(2).and_then(|v| v.parse().ok()).unwrap_or(2048);
+        println!("{rounds} rounds a case; list A's own dispatch before its copy: {heavy_groups} groups of 64 threads");
+        println!("{:<22} {:<18} {:<14} {:<12} {:>10} {:>10}", "barrier in list B", "A and B submitted", "A ends with", "B reads behind", "stale word", "stale count");
+        // The same through root views (a GPU address in the root arguments, no size): D3D12
+        // promises nothing there; Windows drivers give zeros for address 0 and whatever lies
+        // behind a buffer's end. `rootview <null|valid> <offset> <read|store>`.
+        if std::env::args().nth(1).as_deref() == Some("rootview") {
+            let arg = |n: usize| std::env::args().nth(n).unwrap_or_default();
+            let null = arg(2) == "null";
+            let offset: u32 = arg(3).parse().unwrap_or(0);
+            let store = arg(4) == "store";
+            const ROOTS: &str = r#"
+cbuffer C : register(b0) { uint offset; uint unused; };
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+RWByteAddressBuffer result : register(u1);
+[numthreads(1, 1, 1)] void probe(uint3 id : SV_DispatchThreadID) { uint v = src.Load(offset); result.Store(0, v); result.Store(4, 0x600Du); }
+[numthreads(1, 1, 1)] void put(uint3 id : SV_DispatchThreadID) { dst.Store(offset, 0xBADu); result.Store(4, 0x600Du); }
+"#;
+            let view = |kind, register| D3D12_ROOT_PARAMETER {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: 0 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let params = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                view(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 4, pParameters: params.as_ptr(), ..Default::default() };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+            // `ORDERTEST_DXIL=<folder>`: the same two programs as DXIL (probe.dxil, put.dxil).
+            let dxil = std::env::var_os("ORDERTEST_DXIL").map(|dir| {
+                std::fs::read(std::path::Path::new(&dir).join(if store { "put.dxil" } else { "probe.dxil" })).expect("the DXIL file")
+            });
+            let mut code = None;
+            let mut errors = None;
+            let entry = if store { s!("put") } else { s!("probe") };
+            if dxil.is_none() {
+                if let Err(e) = D3DCompile(ROOTS.as_ptr().cast(), ROOTS.len(), s!("roots"), None, None, entry, s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors)) {
+                    let text = errors.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned());
+                    panic!("the shader did not compile: {e} {text:?}");
+                }
+            }
+            let code: Option<ID3DBlob> = code;
+            let bytes: &[u8] = match (&dxil, &code) {
+                (Some(d), _) => d,
+                (None, Some(c)) => std::slice::from_raw_parts(c.GetBufferPointer().cast::<u8>(), c.GetBufferSize()),
+                _ => unreachable!(),
+            };
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            print!("{}", if dxil.is_some() { "DXIL: " } else { "DXBC: " });
+            let source = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let target = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let out = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(&device, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let (alloc, list) = gpu.list();
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let constants = [offset, 0];
+            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, if null && !store { 0 } else { source.GetGPUVirtualAddress() });
+            list.SetComputeRootUnorderedAccessView(2, if null && store { 0 } else { target.GetGPUVirtualAddress() });
+            list.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            list.Close().unwrap();
+            gpu.run(&[&list]);
+            gpu.idle();
+            let mut read = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut read)).unwrap();
+            let read = read.cast::<u32>();
+            let (value, marker) = (*read, *read.add(1));
+            println!(
+                "{} through a root view {} at byte {offset}: {}",
+                if store { "a store" } else { "a read" },
+                if null { "at address 0" } else { "of a buffer of 4096 bytes" },
+                if marker == 0x600D { format!("the program ran to its end (read {value:#x})") } else { "THE PROGRAM DID NOT FINISH".to_owned() },
+            );
+            return;
+        }
+        // What a read or a store through a null view, or past a view's end, does: D3D12 says a
+        // read gives zeros and a store is dropped. `nulls <which> <offset> <read|store>`.
+        if std::env::args().nth(1).as_deref() == Some("nulls") {
+            let arg = |n: usize| std::env::args().nth(n).unwrap_or_default();
+            let which: u32 = arg(2).parse().unwrap_or(0);
+            let offset: u32 = arg(3).parse().unwrap_or(0);
+            let store = arg(4) == "store";
+            const NULLS: &str = r#"
+cbuffer C : register(b0) { uint offset; uint which; };
+ByteAddressBuffer srcs[2] : register(t0);
+RWByteAddressBuffer dsts[2] : register(u0);
+[numthreads(1, 1, 1)] void probe(uint3 id : SV_DispatchThreadID) { uint v = srcs[which].Load(offset); dsts[1].Store(0, v); dsts[1].Store(4, 0x600Du); }
+[numthreads(1, 1, 1)] void put(uint3 id : SV_DispatchThreadID) { dsts[which].Store(offset, 0xBADu); dsts[1].Store(4, 0x600Du); }
+"#;
+            let ranges = [
+                D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 2, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0 },
+                D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 2, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 2 },
+            ];
+            let params = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+            let mut code = None;
+            let mut errors = None;
+            let entry = if store { s!("put") } else { s!("probe") };
+            if let Err(e) = D3DCompile(NULLS.as_ptr().cast(), NULLS.len(), s!("nulls"), None, None, entry, s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors)) {
+                let text = errors.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned());
+                panic!("the shader did not compile: {e} {text:?}");
+            }
+            let code: ID3DBlob = code.unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let at = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + n * step };
+            let srv = |elements: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: 0x1688,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: elements, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                },
+            };
+            let uav = |elements: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: elements, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+                },
+            };
+            let source = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
+            let target = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let out = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(&device, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            device.CreateShaderResourceView(&source, Some(&srv(1024)), at(0));
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv(0)), at(1));
+            // Stores: view 0 a buffer of its own, view 1 the result's (the null one takes its place when asked).
+            if store && which == 1 {
+                device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav(0)), at(2));
+            } else {
+                device.CreateUnorderedAccessView(&target, None::<&ID3D12Resource>, Some(&uav(1024)), at(2));
+            }
+            device.CreateUnorderedAccessView(&out, None::<&ID3D12Resource>, Some(&uav(1024)), at(3));
+            let (alloc, list) = gpu.list();
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            // A store through the null view is asked of view 0 (the null one sits there then).
+            let index = if store { 0 } else { which };
+            let constants = [offset, index];
+            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            list.Close().unwrap();
+            gpu.run(&[&list]);
+            gpu.idle();
+            let mut read = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut read)).unwrap();
+            let read = read.cast::<u32>();
+            let (value, marker) = (*read, *read.add(1));
+            println!(
+                "{} through {} at byte {offset}: {}",
+                if store { "a store" } else { "a read" },
+                if (store && which == 1) || (!store && which == 1) { "a null view" } else { "a view of 4096 bytes" },
+                if marker == 0x600D { format!("the program ran to its end (read {value:#x})") } else { "THE PROGRAM DID NOT FINISH".to_owned() },
+            );
+            return;
+        }
+        // Across queues: list A on another queue, its fence signalled behind it, and this
+        // queue told to wait for that value before list B (`ID3D12CommandQueue::Wait`).
+        if std::env::args().nth(3).as_deref() == Some("queues") {
+            let other: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let copies: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }).unwrap();
+            let other_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let copy_alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+            let copy_list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &copy_alloc, None).unwrap();
+            copy_list.Close().unwrap();
+            let big = [
+                buffer(&device, 64 << 20, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON),
+                buffer(&device, 64 << 20, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON),
+            ];
+            let mut sent = 0u64;
+            println!("{:<34} {:<22} {:>10} {:>10}", "list A runs on", "this queue waits", "stale word", "stale count");
+            for (on_copy, waits) in [(false, false), (false, true), (true, false), (true, true)] {
+                let (mut stale_word, mut stale_count, mut counted) = (0u32, 0u32, 0u32);
+                for round in 0..rounds {
+                    let groups = 1 + round % 61;
+                    *written = groups;
+                    *written.add(1) = 1;
+                    *written.add(2) = 1;
+                    if on_copy {
+                        copy_alloc.Reset().unwrap();
+                        copy_list.Reset(&copy_alloc, None).unwrap();
+                        // Its own copies first, so that the record's comes late.
+                        for _ in 0..4 {
+                            copy_list.CopyBufferRegion(&big[1], 0, &big[0], 0, 64 << 20);
+                        }
+                        copy_list.CopyBufferRegion(&record, 0, &upload, 0, 12);
+                        copy_list.Close().unwrap();
+                        copies.ExecuteCommandLists(&[Some(copy_list.cast().unwrap())]);
+                        sent += 1;
+                        copies.Signal(&other_fence, sent).unwrap();
+                    } else {
+                        alloc_a.Reset().unwrap();
+                        a.Reset(&alloc_a, None).unwrap();
+                        a.SetComputeRootSignature(&root);
+                        a.SetPipelineState(&heavy);
+                        a.SetComputeRootShaderResourceView(0, record.GetGPUVirtualAddress() + 2048);
+                        a.SetComputeRootUnorderedAccessView(1, scrap.GetGPUVirtualAddress());
+                        a.Dispatch(heavy_groups.max(1), 1, 1);
+                        a.CopyBufferRegion(&record, 0, &upload, 0, 12);
+                        a.Close().unwrap();
+                        other.ExecuteCommandLists(&[Some(a.cast().unwrap())]);
+                        sent += 1;
+                        other.Signal(&other_fence, sent).unwrap();
+                    }
+                    alloc_b.Reset().unwrap();
+                    b.Reset(&alloc_b, None).unwrap();
+                    b.SetComputeRootSignature(&root);
+                    b.SetComputeRootShaderResourceView(0, record.GetGPUVirtualAddress());
+                    b.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                    b.SetPipelineState(&copy);
+                    b.Dispatch(1, 1, 1);
+                    b.SetPipelineState(&count);
+                    b.ExecuteIndirect(&signature, 1, &record, 0, None, 0);
+                    b.Close().unwrap();
+                    if waits {
+                        gpu.queue.Wait(&other_fence, sent).unwrap();
+                    }
+                    gpu.run(&[&b]);
+                    gpu.idle();
+                    // The other queue idle too, before the result is read and the next round.
+                    while other_fence.GetCompletedValue() < sent {
+                        std::thread::yield_now();
+                    }
+                    alloc_c.Reset().unwrap();
+                    c.Reset(&alloc_c, None).unwrap();
+                    c.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    c.CopyBufferRegion(&back, 0, &out, 0, 8);
+                    c.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    c.Close().unwrap();
+                    gpu.run(&[&c]);
+                    gpu.idle();
+                    let (got_word, total) = (*read, *read.add(1));
+                    let ran = total.wrapping_sub(counted);
+                    counted = total;
+                    if round > 0 {
+                        stale_word += u32::from(got_word != groups);
+                        stale_count += u32::from(ran != groups);
+                    }
+                }
+                println!(
+                    "{:<34} {:<22} {:>10} {:>10}",
+                    if on_copy { "a copy queue, behind 256 MB copies" } else { "another direct queue" },
+                    if waits { "for A's fence" } else { "for nothing" },
+                    stale_word,
+                    stale_count
+                );
+            }
+            return;
+        }
+        let split_only = std::env::args().nth(3).is_some();
+        for (same_call, end_a, split) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, false, true), (true, true, true)] {
+            if split_only && !split {
+                continue;
+            }
+            {
+                for barrier in [Barrier::None, Barrier::ComputeToIndirect, Barrier::CopyToIndirect, Barrier::Full, Barrier::LegacyUav] {
+                    let (mut stale_word, mut stale_count) = (0u32, 0u32);
+                    let mut counted = 0u32;
+                    for round in 0..rounds {
+                        let groups = 1 + round % 61;
+                        *written.add(1) = 1;
+                        *written.add(2) = 1;
+                        // A: its own dispatch, then the copy of the record.
+                        alloc_a.Reset().unwrap();
+                        a.Reset(&alloc_a, None).unwrap();
+                        if heavy_groups > 0 {
+                            a.SetComputeRootSignature(&root);
+                            a.SetPipelineState(&heavy);
+                            a.SetComputeRootShaderResourceView(0, record.GetGPUVirtualAddress() + 2048);
+                            a.SetComputeRootUnorderedAccessView(1, scrap.GetGPUVirtualAddress());
+                            a.Dispatch(heavy_groups, 1, 1);
+                        }
+                        a.CopyBufferRegion(&record, 0, &upload, 0, 12);
+                        if end_a {
+                            a.ResourceBarrier(&[transition(&record, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ)]);
+                        }
+                        a.Close().unwrap();
+                        // B: the reads. (The first word is both the word copied out and the
+                        // groups of the indirect dispatch.)
+                        *written = groups;
+                        alloc_b.Reset().unwrap();
+                        b.Reset(&alloc_b, None).unwrap();
+                        let global = |before: i32, after: i32, from: i32, to: i32| D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC(before),
+                            SyncAfter: D3D12_BARRIER_SYNC(after),
+                            AccessBefore: D3D12_BARRIER_ACCESS(from),
+                            AccessAfter: D3D12_BARRIER_ACCESS(to),
+                        };
+                        let given = match barrier {
+                            Barrier::None | Barrier::LegacyUav => None,
+                            Barrier::ComputeToIndirect => Some(global(0x80, 0x80 | 0x800, 0x10, 0x80 | 0x200)),
+                            Barrier::CopyToIndirect => Some(global(0x200, 0x80 | 0x800, 0x400, 0x80 | 0x200)),
+                            Barrier::Full => Some(global(0x1, 0x1, 0, 0)),
+                        };
+                        if let Some(g) = &given {
+                            b7.Barrier(&[D3D12_BARRIER_GROUP {
+                                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                                NumBarriers: 1,
+                                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g },
+                            }]);
+                        }
+                        if barrier == Barrier::LegacyUav {
+                            b.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                        }
+                        if split {
+                            b.ClearRenderTargetView(view, &[0.0, 0.0, 0.0, 0.0], None);
+                        }
+                        b.SetComputeRootSignature(&root);
+                        b.SetComputeRootShaderResourceView(0, record.GetGPUVirtualAddress());
+                        b.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                        b.SetPipelineState(&copy);
+                        b.Dispatch(1, 1, 1);
+                        b.SetPipelineState(&count);
+                        b.ExecuteIndirect(&signature, 1, &record, 0, None, 0);
+                        if end_a {
+                            // Back to the state A's copy takes it from.
+                            b.ResourceBarrier(&[transition(&record, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        }
+                        b.Close().unwrap();
+                        if same_call {
+                            gpu.run(&[&a, &b]);
+                        } else {
+                            gpu.run(&[&a]);
+                            gpu.run(&[&b]);
+                        }
+                        gpu.idle();
+                        // C: what B wrote, read with the queue idle before and after.
+                        alloc_c.Reset().unwrap();
+                        c.Reset(&alloc_c, None).unwrap();
+                        c.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        c.CopyBufferRegion(&back, 0, &out, 0, 8);
+                        c.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        c.Close().unwrap();
+                        gpu.run(&[&c]);
+                        gpu.idle();
+                        let (got_word, total) = (*read, *read.add(1));
+                        let ran = total.wrapping_sub(counted);
+                        counted = total;
+                        if round > 0 {
+                            stale_word += u32::from(got_word != groups);
+                            stale_count += u32::from(ran != groups);
+                        }
+                    }
+                    println!(
+                        "{:<22} {:<18} {:<14} {:<12} {:>10} {:>10}",
+                        format!("{barrier:?}"),
+                        if same_call { "in one call" } else { "in two calls" },
+                        if end_a { "a transition" } else { "nothing" },
+                        if split { "a clear" } else { "nothing" },
+                        stale_word,
+                        stale_count
+                    );
+                }
+            }
+        }
+    }
+}
