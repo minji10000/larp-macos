@@ -587,13 +587,42 @@ fn check(
             &shader.dxil,
         );
     }
-    if let Some((h, stub_ps)) = &checks.host {
+    // `LARP_TRANSLATE_STAGES=<vs,ps,cs,ms>`: host pipelines for programs of
+    // these stages only. `LARP_TRANSLATE_TRACE=1`: a line on standard error
+    // before and after each host pipeline is made, with the shader's hash,
+    // so that with `--jobs 1` what the host's own compiler says in between
+    // (or its dying, which a host may not report at creation) is known to
+    // be about that program (docs/macos.md).
+    let stage = match shader.stage {
+        HwStage::Vs => "vs",
+        HwStage::Cs => "cs",
+        HwStage::Ms => "ms",
+        _ => "ps",
+    };
+    let wanted = std::env::var("LARP_TRANSLATE_STAGES")
+        .map_or(true, |list| list.split(',').any(|s| s.trim().eq_ignore_ascii_case(stage)));
+    let traced = std::env::var_os("LARP_TRANSLATE_TRACE").is_some();
+    if let Some((h, stub_ps)) = checks.host.as_ref().filter(|_| wanted) {
+        if traced {
+            let hash = shader.dxil.windows(4).position(|w| w == b"HASH").and_then(|at| shader.dxil.get(at + 12..at + 28));
+            let hash: String = hash.unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
+            eprintln!("TRACE making {stage} {hash} {} bytes: {}", shader.dxil.len(), label());
+        }
+        let began = std::time::Instant::now();
         let made = match shader.stage {
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
+            // `LARP_TRANSLATE_PS=reads`: with a pixel shader that reads
+            // all the mesh shader hands on (`host::reading_ps`).
+            HwStage::Ms if std::env::var("LARP_TRANSLATE_PS").as_deref() == Ok("reads") => {
+                host::reading_ps(&shader).and_then(|ps| h.mesh_pipeline(&shader, &ps).map(drop))
+            }
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
             _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
         };
+        if traced {
+            eprintln!("TRACE made {stage} in {} ms: {}", began.elapsed().as_millis(), if made.is_ok() { "ok" } else { "refused" });
+        }
         match made {
             Ok(()) => {
                 *counter(t, shader.stage, 3) += 1;

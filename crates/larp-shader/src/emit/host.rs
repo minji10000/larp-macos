@@ -546,6 +546,75 @@ pub fn stub_ps() -> HostShader {
     stub(true, vec![target])
 }
 
+/// A pixel shader that reads every component of the arbitrary outputs
+/// `before` (a mesh or vertex shader) hands on, and writes their sum to
+/// target 0. With it the stage before must make all its outputs, as with a
+/// title's pixel shader; with [`stub_ps`], which reads nothing, a host's
+/// compiler may drop them, and what it does with a mesh shader's outputs is
+/// then not tried (Apple's dies on some mesh programs only when their
+/// outputs are read, docs/macos.md).
+pub fn reading_ps(before: &HostShader) -> Result<HostShader, String> {
+    use super::bitcode::{Attr, Bin, Cast, Term};
+    let mut inputs: Vec<SigElement> =
+        sig(&before.dxil, FourCC::OSG1)?.into_iter().filter(|e| e.kind == 0 && e.row.is_some()).collect();
+    for e in &mut inputs {
+        e.usage = (1 << e.cols) - 1;
+        // Linear for floats, constant for integers.
+        e.interp = if e.comp == 9 { 2 } else { 1 };
+    }
+    let mut s = super::shader::Shader::new(true);
+    s.inputs = inputs.clone();
+    let b = s.entry;
+    let mut sum = s.m.f32(0);
+    for (id, e) in inputs.iter().enumerate() {
+        for col in 0..e.cols {
+            let float = e.comp == 9;
+            let (name, ty) = if float { ("loadInput.f32", s.t.f32) } else { ("loadInput.i32", s.t.i32) };
+            let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let mut value = s.op(b, name, Attr::ReadNone, ty, 4, &args);
+            if !float {
+                value = s.m.cast(b, Cast::UiToFp, value, s.t.f32);
+            }
+            sum = s.m.bin(b, Bin::Add, sum, value);
+        }
+    }
+    let target = SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 15,
+        half: false,
+    };
+    for col in 0..4u8 {
+        let value = if col == 0 { sum } else { s.m.f32(0) };
+        let args = [s.m.i32(0), s.m.i32(0), s.m.i8(col), value];
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
+    }
+    s.outputs = vec![target];
+    s.m.terminate(b, Term::Ret);
+    Ok(HostShader {
+        stage: crate::native::HwStage::Ps,
+        dxil: s.finish(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    })
+}
+
 fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
     use super::bitcode::{Attr, Term};
     let mut s = super::shader::Shader::new(pixel);
