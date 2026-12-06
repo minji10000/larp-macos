@@ -2,7 +2,7 @@
 
 larp is a Windows program. On a Mac it runs as one: the Windows build under **CrossOver's Wine**, its x86-64 code (the title's with it) translated by **Rosetta 2**, and D3D12 provided by Apple's **D3DMetal** on Metal. Nothing of the layer is native macOS code.
 
-> **Status: the title runs and is not stable yet.** Build 1.0.2.1 boots, shows its menus, plays its opening scene and reaches its first playable scene with a correct picture, at about 24 fps in the opening scene and about 20 fps in the playable one at 1920x1080 on the Mac below, with the GPU as the limit. Runs end early: one of the title's command buffers faults or hangs the GPU, and after the second such error macOS ignores everything the process submits (a black picture, or a stall). [Section 6](#6-the-title-on-this-mac) has the measurements, [section 7](#7-open-problems) what is wrong and what is known about each.
+> **Status: the title runs and can be played, without its ray-traced lighting.** Build 1.0.2.1 boots, shows its menus, plays its opening scene and its first playable scene, where a run of nine minutes had no GPU error at 28 to 29 fps at 1920x1080 on the Mac below. That is with host ray tracing off, which is how `larp.sh` starts it: interiors are much darker than they should be. With host ray tracing on the picture is right and the GPU faults within minutes, after which macOS ignores what the title submits ([7.1](#71-host-ray-tracing-faults-the-gpu)). One run of seven also stood still when the world started (7.2).
 
 Measured on: MacBook Pro M4 Max (12 performance + 4 efficiency cores, 40 GPU cores, 128 GB), macOS 27.2.1, CrossOver Wine 26.3 (Wine 11.0), D3DMetal 4.0 beta 3.
 
@@ -90,7 +90,7 @@ The cause was the order of the translator's own output: it widened an f16 half (
 
 A Metal mesh shader's outputs for one thread group may take 32,768 bytes, by Metal's own count, which is not D3D12's. D3D12 counts the components. Metal lays a vertex out as a struct: the position's 16 bytes, 16 more if there is any clip distance, then every other element in the order the shader declares them, each taking four bytes a component and starting at a multiple of its own size, so an `xyz` element after an `xyzw` one costs up to 8 bytes of padding and the same elements take more or fewer bytes by their order. halfwave50 measured the rule with a probe (VIctory-macOS, `victory-shader/src/emit/mesh_size.rs`); it gives every total D3DMetal printed for this title here.
 
-520 of the archive's 8,765 mesh programs are over the limit as the console declares them (33,280 to 43,008 bytes, all with 128 vertices), the characters' clothing among them: D3DMetal refused their pipelines (`Total mesh size (N) exceeds the maximum mesh size allowed (32768)`), 1,109 of a run's 88,730, and dropped their draws without a word to the layer, so clothes were black or missing. Only the order of the elements counts, not their registers, and the stages are linked by semantic and register. So on a Mac the translator declares the outputs of a mesh program that is over the limit in the order in which they are smallest, and changes nothing else: not the registers, not the pixel shader, and no program that fits (`crates/larp-shader/src/emit/mesh_size.rs`, set by `larp_shader::emit::set_host_counts_as_metal`; other hosts get the console's order as before). 377 of the 520 programs fit so; a run's refusals went from 1,109 pipelines to 282, and the clothing is drawn. What is left is in 7.2.
+520 of the archive's 8,765 mesh programs are over the limit as the console declares them (33,280 to 43,008 bytes, all with 128 vertices), the characters' clothing among them: D3DMetal refused their pipelines (`Total mesh size (N) exceeds the maximum mesh size allowed (32768)`), 1,109 of a run's 88,730, and dropped their draws without a word to the layer, so clothes were black or missing. Only the order of the elements counts, not their registers, and the stages are linked by semantic and register. So on a Mac the translator declares the outputs of a mesh program that is over the limit in the order in which they are smallest, and changes nothing else: not the registers, not the pixel shader, and no program that fits (`crates/larp-shader/src/emit/mesh_size.rs`, set by `larp_shader::emit::set_host_counts_as_metal`; other hosts get the console's order as before). 377 of the 520 programs fit so; a run's refusals went from 1,109 pipelines to 282, and the clothing is drawn. What is left is in 7.3.
 
 ### 4.7 Microsoft's HLSL compiler
 
@@ -115,7 +115,19 @@ Wine's HID bus leaves game pads to SDL (the SDL2 2.32.10 this Wine carries), and
 
 `larp.sh run` looks before it starts Wine (`tools/macos/pads.m`): when the Mac has a HID game pad and the GameController framework shows no controller, it sets `SDL_JOYSTICK_MFI=0`; otherwise SDL is left as it is, so pads the framework does show come as before. `LARP_PADS=hid` or `mfi` decides without looking, and `larp.sh pads` prints what a run would find, with each pad's identifier for a mapping. Mappings come from `tools/macos/pads.txt` and, if the file is there, `gamecontrollerdb.txt` in `LARP_MACOS_HOME`.
 
-With that the title's start screen was answered from the pad and its first scene played with it (sticks and A, by hand). Not checked: the other buttons one by one, the triggers' sides, and rumble. A pad still in its Xbox mode is not found; unplugging puts this one back there (7.4).
+With that the title's start screen was answered from the pad and its first scene played with it (sticks and A, by hand). Not checked: the other buttons one by one, the triggers' sides, and rumble. A pad still in its Xbox mode is not found; unplugging puts this one back there (7.5).
+
+### 4.11 Lists of one call are sent one by one
+
+The layer sends a submission's lists to the host queue in one `ExecuteCommandLists` call and rests on their order: an upload ahead of a list, the fills of a list's prelude, a record the CPU wrote and the indirect execution that runs by it, the copies behind a list. Every Windows driver runs the lists of a call one behind the other. Metal 4 runs passes side by side unless a barrier orders them, and D3DMetal orders a list behind an earlier list of the same call only where a barrier in the reading list names the kind of work that wrote: with a copy into a buffer in one list (behind a dispatch of the same list) and a dispatch and an indirect dispatch reading that buffer in the next, the second list read the bytes of the round before in 192 to 199 of 199 rounds with no barrier, with the title's barrier from compute to execute-indirect, and with a UAV barrier alike. With a barrier from copy, or from everything, never; and never across two calls, whatever the lists held. Across queues a queue's `Wait` for the other's fence orders as it should (0 of 199 with it, 199 without).
+
+So on a Mac each list goes to the queue in a call of its own (`crates/larp-gpu/src/host.rs`, `run_lists`; `LARP_LISTS_TOGETHER=1` sends them together). The measurements are a small D3D12 program's, run under Wine (`tools/macos/probes/order`). Null views, reads and stores past a view's end, and root views at address 0 or past their buffer's end were tried the same way, as DXBC and as DXIL: D3DMetal gives zeros and drops the stores, as Windows drivers do.
+
+### 4.12 Every ray-tracing structure in a buffer of its own
+
+D3D12 does not say how large a build's destination is. D3DMetal makes the Metal structure of a build as large as what is left of the D3D12 buffer from the destination on. The layer builds the title's structures where the title allocates them, in blocks of structure memory the layer made as buffers (the arena's block is 500 MB and holds thousands), so every Metal structure lay over all those behind it in its block: of 7,071 alive in one run, 6,967 lay over part of another, the first 524,271,616 bytes at offset 0x4000 (`tools/macos/metal-accel.m`, a library for the title's process that notes where D3DMetal makes each structure).
+
+On a Mac a build or copy of the title's therefore goes into a buffer of the layer's made for it alone, of the size the host asks, and the title's address names it as before (`crates/larp-gpu/src/rt.rs`, `own_buffers`; `LARP_RT_SHARED=1` builds in the title's blocks there too). No structure lies over another then. It did not end the faults of 7.1.
 
 ## 5. Switches
 
@@ -127,6 +139,11 @@ With that the title's start screen was answered from the pad and its first scene
 | `LARP_UNKNOWN_BUILD` | unset | `1` runs a title the layer has no tables for; only for the stand-in title of `smoke.sh` |
 | `LARP_RESOLUTION` | `1920x1080` in `larp.sh` | the title's output size; `title` for its own |
 | `LARP_METAL_COMPILE` | `max` in `larp.sh` | `off` leaves Metal's compile concurrency alone, `observe` only reports it (4.8) |
+| `D3DM_SUPPORT_DXR` | `0` in `larp.sh` | Apple's switch for host ray tracing: `1` turns it on (the title's lighting as it should be, and the faults of 7.1) |
+| `LARP_LISTS_TOGETHER` | unset | `1` sends a submission's lists in one call (4.11) |
+| `LARP_RT_SHARED` | unset | `1` builds ray-tracing structures in the title's blocks (4.12) |
+| `LARP_INSERT_LIBRARIES` | unset | libraries of one's own for the title's process (a tracer); `larp.sh` puts them into `DYLD_INSERT_LIBRARIES`, which macOS hands on through no shell |
+| `LARP_SHADER_SAVE_FAILED` | unset | a folder for the title's shader containers that do not translate |
 | `LARP_PADS` | `auto` in `larp.sh` | `hid` has SDL take game pads from IOHID (`SDL_JOYSTICK_MFI=0`), `mfi` leaves them to the GameController framework; unset, `larp.sh` looks and chooses (4.10) |
 | `LARP_METAL_PROFILE` | unset | a file for the card's time by kind of work (6.3) |
 | `LARP_DISPATCH_STATS` | unset | a file for the dispatches by host pipeline (6.3) |
@@ -160,10 +177,12 @@ From a start to the world: about a minute with warm caches (the listed pipelines
 | Opening scene | 1920x1080, `--console series-s` | 29.4 fps | 93% |
 | Opening scene | no host ray tracing (`D3DM_SUPPORT_DXR=0`) | 30.5 fps, **nearly black picture** | 93% |
 | First playable scene, standing still | 1920x1080 | 19.3 to 21.2 fps, about 5,000 draws a frame | 98 to 100% |
+| First playable scene | 1920x1080, structures in buffers of their own (4.12) | 24.6 to 24.9 fps (one run of 170 s) | |
+| First playable scene | 1920x1080, no host ray tracing (`larp.sh`'s default) | 27 to 29 fps, **dark interiors** | |
 
 (Opening scene with `LARP_FRAME_RATE=60`, the frame lines from 8 s to about 70 s after the world's first; the playable scene with the title's cap of 30.) The GPU is the limit at 1920x1080: no thread of the process is busy more than 40% of the time, and the layer spends 4 to 5 ms of a frame preparing submissions. Going from 1920x1080 to 1280x720 takes 8 ms off a 42 ms frame, so about two thirds of the GPU's frame does not depend on the picture's size. Where the GPU has room (the opening scene at 1280x720 without ray tracing, 34.7 fps at 84%) the title's own frame under Rosetta is what is left, about 29 ms.
 
-The frame rates of the playable scene at other sizes are not in the table: those runs ended in the GPU errors of 7.1 before they could be measured.
+The frame rates of the playable scene at other sizes are not in the table: those runs, with host ray tracing, ended in the GPU errors of 7.1 before they could be measured.
 
 ### 6.3 Where the GPU's time goes
 
@@ -178,18 +197,29 @@ Two tools say more than the channel:
 
 ## 7. Open problems
 
-### 7.1 GPU page faults and hangs end a run
+### 7.1 Host ray tracing faults the GPU
 
-D3DMetal's log shows command buffers that end with `kIOGPUCommandBufferCallbackErrorPageFault` (a shader touched memory that is not mapped) or `kIOGPUCommandBufferCallbackErrorHang` (one ran too long); the buffers in flight with it are discarded as `InnocentVictim`. After the second such error macOS answers every later commit of the process with `SubmissionsIgnored`: the title goes on at its full frame rate with a black picture and an idle GPU, or the layer waits for a fence that never comes (`stall: no frame begun for 20 s`, then the title's own watchdog). Of 24 runs that reached the world (the measuring runs of section 6 among them), 12 had a page fault or a hang and 5 stood still; the playable scene ended this way in each of its runs at 1280x720, 1664x936 and 2560x1440 (one each), and in one of three at 1920x1080.
+With host ray tracing on (`D3DM_SUPPORT_DXR=1`), D3DMetal's log shows command buffers that end with `kIOGPUCommandBufferCallbackErrorPageFault` or `kIOGPUCommandBufferCallbackErrorHang`; the buffers in flight with one are discarded as `InnocentVictim`. After a few, macOS answers every later commit of the process with `SubmissionsIgnored`: the title goes on at its full frame rate with a black picture and an idle GPU, or the layer waits for a fence that never comes (`stall: no frame begun for 20 s`, then the title's own watchdog). Every run of the playable scene with host ray tracing met one within three minutes, most within one.
 
-What is known about the cause:
+What the system says they are (`/Library/Logs/DiagnosticReports/gpuEvent-wine-*.ips`, one per GPU restart until the day's limit of reports; the kernel log has `IOGPUScheduler::hardware_error_interrupt` for each): of 24 for the title, 16 were `BIF0 page fault`, a read by a compute program at an address nothing of the process lies at (0x12000, 0x100000, 0x23be6d34840, 0x6dbeec00000, ...; 15 of them from one requestor), 4 `MMU interrupt`, and 4 `CDM Kill timeout`: the card could not stop a compute program within about 100 ms (the commits with a hang end 100 to 130 ms after they begin, whatever they hold). The "hang" is not a program that runs long: the work that had not finished when the card gave up was the meshlet culling's indirect dispatches in one commit, the layer's own argument clamp (one group of 64 threads) in another, nothing at all in a third.
 
-- The hangs are in **indirect compute dispatches**. `LARP_METAL_PROFILE` writes the work of a commit that ends so, in order, with what each stretch took (6.3): in three hung commits the first stretch without an end was an indirect dispatch of 64 or 128 threads a group among the title's meshlet culling programs (`CS_BatchCullMeshlets`, `CS_BatchCullPreSkinnedMeshlets` and the argument programs around them, found by their group sizes and counts in `LARP_DISPATCH_STATS`), or a run of small dispatches right behind the frame's first screen-sized pass. Which program a page fault is in has not been caught.
-- It is not the barriers' visibility: every one of the 231,295 barriers D3DMetal recorded in a run asked for `MTL4VisibilityOptionDevice`, so what a program writes ahead of an indirect dispatch is flushed for it.
-- `D3DM_BOUNDS_CHECK=1` changes nothing: a run with it had three hangs and a page fault.
-- A translated loop is left after 2^20 turns a lane (`crates/larp-shader/src/emit/mod.rs`, `loop_limit`), which in a dispatch of many groups is seconds on the card: a loop whose count comes from data the host has not got, or a value the two 32-lane halves of a console wave do not share, would look exactly like this. The diagnostics build names such loops (`LARP_LOOP_REPORT=1`) and can lower the limit (`LARP_SHADER_LOOP_LIMIT`); that is the next thing to run.
+Without host ray tracing (`D3DM_SUPPORT_DXR=0`) three runs of the playable scene of 200 to 560 s had no GPU error; a fourth had two page faults while the world loaded and went on. That is why `larp.sh` leaves it off.
 
-### 7.2 Mesh programs over Metal's output limit in any order
+What was found on the way, and fixed: the lists of one call are not run in order (4.11), and the structures lay over each other (4.12). Neither ended the faults. What was ruled out, each by a run or a test:
+
+- The indirect dispatches' records: read back at the fault, each held what its writer put there (0 to 2,523 groups). (`tools/macos/metal-trail.m` prints the work of a commit that ends so, in order, with when each part was done and each indirect record's three words; like the other two it is loaded with `LARP_INSERT_LIBRARIES`.)
+- The order of passes: with every Metal pass made to wait for every stage of all passes before it (a consumer barrier at each encoder's start and every stage in D3DMetal's own queue barriers: `tools/macos/metal-serial.m`), and with the title's compute queues on the graphics queue (`LARP_ONE_QUEUE=1`), the hangs came as before.
+- The order of a call's builds (a barrier behind every build), and instances that name no bottom level (given a bottom level of one triangle in place of address 0).
+- Reads and stores through null views, past a view's end and through root views at address 0 or past their buffer: D3DMetal gives zeros and drops the stores (4.11).
+- `D3DM_BOUNDS_CHECK=1`.
+
+Not looked at yet: updates in place and compactions (D3DMetal compacts into structures as large as their source for some), what a ray query does at an instance whose bottom level was built in the same list, and the 9,000 buffers of 4.12 against one heap of D3DMetal's choosing.
+
+### 7.2 A run stands still when the world starts
+
+One default run of seven stopped when the world's first frames were drawn: the layer waits 20 s for the card (`stall: no frame begun for 20 s`, the relay thread in `CardWait`), with no GPU error in D3DMetal's log, and the title's watchdog ends the run. Not looked into.
+
+### 7.3 Mesh programs over Metal's output limit in any order
 
 143 mesh programs are over Metal's 32,768 bytes even in their smallest order (4.6), at 260 to 292 bytes a vertex against the 256 that fit: 282 of a run's pipelines are still refused, and their draws dropped. They are variants of the character, mirror-reflection and lit-transform families (`PedTransform*Fire`, `*_Decals`, `MirrorReflectionPedTransform*`, `TransformLit`), not the common ones. What each needs, counted over the 173 such pairs of mesh and pixel program in a run's pipelines:
 
@@ -197,14 +227,14 @@ What is known about the cause:
 - **43 more fit when the unread channels at an element's ends are trimmed too**, which both stages must then declare alike.
 - **11 need more** (`TransformLit` with `TexturedDeferred`): they fit without their clip distances, which cost 20 bytes a vertex. VIctory-macOS leaves out the distances such a program writes as constants that never clip.
 
-### 7.3 Pixel shaders that read a triangle's corner values
+### 7.4 Pixel shaders that read a triangle's corner values
 
 164 pixel shaders use `attributeAtVertex`, which Metal's converter does not take (`Failed to compile fragment function`, no more is said): 330 pipelines, among them the cascaded shadow passes and the trail maps. Every one of the 164 fails in every pipeline, and no pixel shader without the operation fails so.
 
-### 7.4 Smaller
+### 7.5 Smaller
 
 - A game pad that speaks only the Xbox protocol on USB (a GameSir G7 Pro when plugged in, 4.10) is not found: macOS has no driver for it, and nothing in the repository starts the protocol with it, which is what moved this pad to its HID mode. Which step of that does it (opening it, claiming its interface, the first packet) is not known.
-- 29 compute programs met after the opening scene do not translate (`malformed shader: no DXIL part`); what they are has not been looked at.
+- 29 compute programs do not translate (`malformed shader: no DXIL part`): the title's FSR 4 passes (`fsr4_model_v07_fp8_no_scale_pass<n>`), whose containers hold an `ACCC` part and no DXIL (`LARP_SHADER_SAVE_FAILED` wrote them out). Their dispatches are dropped.
 - `LARP_CARD_TIMES` has only zeros here (section 3), and the one run with it stood still twelve seconds into the world.
 - With `D3DM_MTL4=0` host ray tracing refuses structures (their host size is larger than the range the title gave) and the one run stood still.
 - Under the profile of 6.3 about half of the timestamp pairs are not answered inside their commit's time and are left out.
