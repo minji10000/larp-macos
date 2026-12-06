@@ -110,6 +110,7 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod mesh_size;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -124,6 +125,23 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, set_host_max_wave};
+
+/// See [`set_host_counts_as_metal`].
+static HOST_COUNTS_AS_METAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host is Apple's Metal (behind D3DMetal, on a Mac): a mesh
+/// shader's outputs are then declared in the order in which they are
+/// smallest by Metal's count when they are over its limit (`mesh_size`).
+/// Part of what a kept translation was made with. Unset (every other host),
+/// the outputs are declared in the console's order.
+pub fn set_host_counts_as_metal(metal: bool) {
+    HOST_COUNTS_AS_METAL.store(metal, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_host_counts_as_metal`].
+pub fn host_counts_as_metal() -> bool {
+    HOST_COUNTS_AS_METAL.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -1021,6 +1039,14 @@ fn emit_program(
     prims.retain(|e| !matches!(e.kind, 10 | 30));
     for e in &mut prims {
         e.interp = 1;
+    }
+    // On a host that counts a mesh shader's outputs as Metal does, outputs
+    // over its limit are declared in the order in which they are smallest
+    // (`mesh_size`); their registers, and so the pixel shader, are as before.
+    if host_counts_as_metal()
+        && let crate::native::StageIo::Ms(ms) = &native.io
+    {
+        mesh_size::fit(&mut outputs, &mut prims, ms.max_vertices, ms.max_primitives);
     }
     // A mesh group's id arrives multiplied by max(threads, vertices,
     // primitives) (the code divides by that); the thread count is in PSV0

@@ -182,6 +182,9 @@ pub fn run(
     if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
     }
+    // On a Mac, as the layer translates there (mesh outputs in the order
+    // Metal counts smallest).
+    larp_shader::emit::set_host_counts_as_metal(larp_core::host::on_macos());
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

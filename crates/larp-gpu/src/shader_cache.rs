@@ -74,6 +74,9 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // And whether it counts a mesh shader's outputs as Metal does
+        // (their order is another then, `larp_shader::emit::mesh_size`).
+        hash.update(&[u8::from(larp_shader::emit::host_counts_as_metal())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
