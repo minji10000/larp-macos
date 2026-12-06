@@ -30,10 +30,20 @@ impl Face {
     /// The faces to ask for, in order. Wine has neither Segoe face; it has
     /// Tahoma, and the Linux fonts it can see often include DejaVu Sans, which
     /// has both signs. MS Gothic, which Proton ships, has the sign of Enter.
+    /// On macOS Wine sees the Mac's fonts: Wine's Tahoma has no arrows, and
+    /// Lucida Grande, Arial Unicode MS and Apple Symbols each have the
+    /// arrows and both signs (an M4 Max, macOS 27.2, CrossOver Wine 26.3).
     fn names(self) -> &'static [&'static str] {
         match self {
             Self::Letters => &["Segoe UI", "Tahoma"],
-            Self::Signs => &["Segoe UI Symbol", "DejaVu Sans", "MS Gothic"],
+            Self::Signs => &[
+                "Segoe UI Symbol",
+                "DejaVu Sans",
+                "MS Gothic",
+                "Lucida Grande",
+                "Arial Unicode MS",
+                "Apple Symbols",
+            ],
         }
     }
 }
