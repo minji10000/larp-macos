@@ -12,7 +12,11 @@
 //!       the same through a root view; ORDERTEST_DXIL=<folder> takes probe.dxil and put.dxil
 //!       (the two programs of `ROOTS` compiled to DXIL) in place of DXBC
 //!
-//! One case a process for the last two: a fault ends more than the case.
+//!   wine .../order.exe kill <seconds> <loops> <groups> <dispatches a list> <barriers 0|1> <other queues>
+//!       compute passes of chosen length while other queues of the process make the card
+//!       go from one to another: is every one finished, and how long does a list take?
+//!
+//! One case a process for the last three: a fault ends more than the case.
 //!
 //! The first: does work on a D3D12 queue see what earlier lists on the same queue wrote?
 //!
@@ -142,6 +146,167 @@ fn main() {
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let mut gpu = Gpu { device: device.clone(), queue, fence, signalled: 0 };
+
+        // Is a compute pass the card is told to stop always stopped in time? Lists of
+        // dispatches of one program on this queue for some seconds, each waited for, while
+        // (with pressure) other queues of the process send small compute work of their own as
+        // fast as it runs, so that the card goes from one to the other all the time.
+        // `kill <seconds> <loops> <groups> <dispatches a list> <barriers 0|1> <other queues>`:
+        // each thread turns `loops` times; with barriers it then stores to group memory,
+        // waits for its group (twice) and reads a neighbour's word, as the title's programs
+        // and the layer's clamp do.
+        if std::env::args().nth(1).as_deref() == Some("kill") {
+            let arg = |n: usize, or: u32| std::env::args().nth(n).and_then(|v| v.parse().ok()).unwrap_or(or);
+            let (seconds, loops, groups, per_list, barriers, others) = (arg(2, 10), arg(3, 1024), arg(4, 1), arg(5, 1), arg(6, 0), arg(7, 0));
+            const WORK: &str = r#"
+cbuffer C : register(b0) { uint loops; uint barriers; };
+RWStructuredBuffer<uint> dst : register(u0);
+groupshared uint held[64];
+[numthreads(64, 1, 1)]
+void work(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    uint x = id.x;
+    for (uint i = 0; i < loops; i++) x = x * 1664525u + 1013904223u;
+    if (barriers != 0) {
+        held[gi] = x;
+        GroupMemoryBarrierWithGroupSync();
+        uint y = held[63 - gi];
+        for (uint j = 0; j < loops; j++) y = y * 1664525u + 1013904223u;
+        held[gi] = y;
+        GroupMemoryBarrierWithGroupSync();
+        x = held[(gi + 1) & 63];
+    }
+    dst[16 + (id.x & 1023)] = x;
+    if (id.x == 0) { uint was; InterlockedAdd(dst[0], 1u, was); }
+}
+"#;
+            struct Own<T>(T);
+            // SAFETY: D3D12 objects are free-threaded.
+            unsafe impl<T> Send for Own<T> {}
+            let make = |device: &ID3D12Device| -> (ID3D12RootSignature, ID3D12PipelineState) {
+                let params = [
+                    D3D12_ROOT_PARAMETER {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                        Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 } },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    },
+                    D3D12_ROOT_PARAMETER {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                    },
+                ];
+                let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+                let mut blob: Option<ID3DBlob> = None;
+                D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+                let blob = blob.unwrap();
+                let root: ID3D12RootSignature =
+                    device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+                let mut code = None;
+                let mut errors = None;
+                if let Err(e) = D3DCompile(WORK.as_ptr().cast(), WORK.len(), s!("work"), None, None, s!("work"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors)) {
+                    let text = errors.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned());
+                    panic!("the shader did not compile: {e} {text:?}");
+                }
+                let code: ID3DBlob = code.unwrap();
+                let pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                        ..Default::default()
+                    })
+                    .expect("a pipeline");
+                (root, pso)
+            };
+            let (root, pso) = make(&device);
+            let out = buffer(&device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(&device, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            // The other queues: each a thread that sends one small dispatch after another.
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sent_by_others = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut threads = Vec::new();
+            for _ in 0..others {
+                let (device, stop, count) = (Own(device.clone()), stop.clone(), sent_by_others.clone());
+                threads.push(std::thread::spawn(move || {
+                    let device = device;
+                    let device = &device.0;
+                    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+                    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                    let (root, pso) = make(device);
+                    let out = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                    list.Close().unwrap();
+                    let mut value = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        alloc.Reset().unwrap();
+                        list.Reset(&alloc, None).unwrap();
+                        list.SetComputeRootSignature(&root);
+                        list.SetPipelineState(&pso);
+                        let constants = [64u32, 0];
+                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                        list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                        list.Dispatch(1, 1, 1);
+                        list.Close().unwrap();
+                        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                        value += 1;
+                        queue.Signal(&fence, value).unwrap();
+                        let began = std::time::Instant::now();
+                        while fence.GetCompletedValue() < value && began.elapsed().as_secs() < 5 {
+                            std::thread::yield_now();
+                        }
+                        count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }));
+            }
+            let (alloc, list) = gpu.list();
+            let began = std::time::Instant::now();
+            let (mut sent, mut lists, mut slow, mut longest, mut total) = (0u64, 0u64, 0u64, 0f64, 0f64);
+            while began.elapsed().as_secs() < u64::from(seconds) {
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, None).unwrap();
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                let constants = [loops, barriers];
+                list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+                for _ in 0..per_list {
+                    list.Dispatch(groups, 1, 1);
+                }
+                list.Close().unwrap();
+                let at = std::time::Instant::now();
+                gpu.run(&[&list]);
+                gpu.idle();
+                let took = at.elapsed().as_secs_f64() * 1e3;
+                sent += u64::from(per_list);
+                lists += 1;
+                total += took;
+                longest = longest.max(took);
+                slow += u64::from(took > 90.0);
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for t in threads {
+                let _ = t.join();
+            }
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            list.Close().unwrap();
+            gpu.run(&[&list]);
+            gpu.idle();
+            let mut read = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut read)).unwrap();
+            let finished = u64::from(*read.cast::<u32>());
+            println!(
+                "{} threads turning {loops} times{}, {groups} groups a dispatch, {per_list} dispatches a list, {others} other queues ({} lists of theirs): {lists} lists in {seconds} s, {:.2} ms a list (longest {longest:.1}, {slow} over 90 ms); dispatches sent {sent}, finished {finished}{}",
+                64 * groups,
+                if barriers != 0 { " with group barriers" } else { "" },
+                sent_by_others.load(std::sync::atomic::Ordering::Relaxed),
+                total / lists.max(1) as f64,
+                if finished == sent & 0xffff_ffff { "" } else { "  <-- NOT ALL FINISHED" },
+            );
+            return;
+        }
 
         let params = [
             D3D12_ROOT_PARAMETER {
