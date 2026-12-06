@@ -12,7 +12,7 @@
 //!       the same through a root view; ORDERTEST_DXIL=<folder> takes probe.dxil and put.dxil
 //!       (the two programs of `ROOTS` compiled to DXIL) in place of DXBC
 //!
-//!   wine .../order.exe kill <seconds> <loops> <groups> <dispatches a list> <barriers 0|1> <other queues>
+//!   wine .../order.exe kill <seconds> <loops> <groups> <dispatches a list> <barriers 0..3> <other queues>
 //!       compute passes of chosen length while other queues of the process make the card
 //!       go from one to another: is every one finished, and how long does a list take?
 //!
@@ -151,38 +151,30 @@ fn main() {
         // dispatches of one program on this queue for some seconds, each waited for, while
         // (with pressure) other queues of the process send small compute work of their own as
         // fast as it runs, so that the card goes from one to the other all the time.
-        // `kill <seconds> <loops> <groups> <dispatches a list> <barriers 0|1> <other queues>`:
+        // `kill <seconds> <loops> <groups> <dispatches a list> <barriers 0|1|2|3> <other queues>`:
         // each thread turns `loops` times; with barriers it then stores to group memory,
         // waits for its group (twice) and reads a neighbour's word, as the title's programs
-        // and the layer's clamp do.
+        // and the layer's clamp do. 2: a quarter of the group's threads have left by then;
+        // 3: they skip the waits by a branch. D3D12 leaves both undefined.
         if std::env::args().nth(1).as_deref() == Some("kill") {
             let arg = |n: usize, or: u32| std::env::args().nth(n).and_then(|v| v.parse().ok()).unwrap_or(or);
             let (seconds, loops, groups, per_list, barriers, others) = (arg(2, 10), arg(3, 1024), arg(4, 1), arg(5, 1), arg(6, 0), arg(7, 0));
-            const WORK: &str = r#"
-cbuffer C : register(b0) { uint loops; uint barriers; };
-RWStructuredBuffer<uint> dst : register(u0);
-groupshared uint held[64];
-[numthreads(64, 1, 1)]
-void work(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint x = id.x;
-    for (uint i = 0; i < loops; i++) x = x * 1664525u + 1013904223u;
-    if (barriers != 0) {
-        held[gi] = x;
-        GroupMemoryBarrierWithGroupSync();
-        uint y = held[63 - gi];
-        for (uint j = 0; j < loops; j++) y = y * 1664525u + 1013904223u;
-        held[gi] = y;
-        GroupMemoryBarrierWithGroupSync();
-        x = held[(gi + 1) & 63];
-    }
-    dst[16 + (id.x & 1023)] = x;
-    if (id.x == 0) { uint was; InterlockedAdd(dst[0], 1u, was); }
-}
-"#;
+            // (The program is `work.hlsl` beside the crate; D3DCompile refuses a thread-group
+            // wait in varying flow control, X4026, so it gets the program without the two
+            // lines of barriers 2 and 3, which then need `ORDERTEST_DXIL`.)
+            const WORK: &str = include_str!("../work.hlsl");
+            let dxil = std::env::var_os("ORDERTEST_DXIL").map(|dir| std::fs::read(std::path::Path::new(&dir).join("work.dxil")).expect("work.dxil"));
+            if dxil.is_none() && barriers >= 2 {
+                println!("barriers {barriers} need the program as DXIL (ORDERTEST_DXIL)");
+                return;
+            }
+            let plain: String = WORK.lines().filter(|l| !l.contains("barriers == 2") && !l.contains("barriers == 3")).map(|l| format!("{l}\n")).collect::<String>().replace("} else if (barriers != 0) {", "if (barriers != 0) {");
+            let dxil = std::sync::Arc::new(dxil);
+            let plain = std::sync::Arc::new(plain);
             struct Own<T>(T);
             // SAFETY: D3D12 objects are free-threaded.
             unsafe impl<T> Send for Own<T> {}
-            let make = |device: &ID3D12Device| -> (ID3D12RootSignature, ID3D12PipelineState) {
+            unsafe fn make(device: &ID3D12Device, dxil: &Option<Vec<u8>>, plain: &str) -> (ID3D12RootSignature, ID3D12PipelineState) { unsafe {
                 let params = [
                     D3D12_ROOT_PARAMETER {
                         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -203,21 +195,28 @@ void work(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                     device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
                 let mut code = None;
                 let mut errors = None;
-                if let Err(e) = D3DCompile(WORK.as_ptr().cast(), WORK.len(), s!("work"), None, None, s!("work"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors)) {
-                    let text = errors.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned());
-                    panic!("the shader did not compile: {e} {text:?}");
+                if dxil.is_none() {
+                    if let Err(e) = D3DCompile(plain.as_ptr().cast(), plain.len(), s!("work"), None, None, s!("work"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors)) {
+                        let text = errors.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned());
+                        panic!("the shader did not compile: {e} {text:?}");
+                    }
                 }
-                let code: ID3DBlob = code.unwrap();
+                let code: Option<ID3DBlob> = code;
+                let bytes: &[u8] = match (dxil, &code) {
+                    (Some(d), _) => d.as_slice(),
+                    (None, Some(c)) => std::slice::from_raw_parts(c.GetBufferPointer().cast::<u8>(), c.GetBufferSize()),
+                    _ => unreachable!(),
+                };
                 let pso: ID3D12PipelineState = device
                     .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                         pRootSignature: std::mem::transmute_copy(&root),
-                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
                         ..Default::default()
                     })
                     .expect("a pipeline");
                 (root, pso)
-            };
-            let (root, pso) = make(&device);
+            } }
+            let (root, pso) = make(&device, &dxil, &plain);
             let out = buffer(&device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let back = buffer(&device, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
             // The other queues: each a thread that sends one small dispatch after another.
@@ -226,12 +225,13 @@ void work(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             let mut threads = Vec::new();
             for _ in 0..others {
                 let (device, stop, count) = (Own(device.clone()), stop.clone(), sent_by_others.clone());
+                let (dxil, plain) = (dxil.clone(), plain.clone());
                 threads.push(std::thread::spawn(move || {
                     let device = device;
                     let device = &device.0;
                     let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
                     let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-                    let (root, pso) = make(device);
+                    let (root, pso) = make(device, &dxil, &plain);
                     let out = buffer(device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
                     let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
@@ -300,7 +300,12 @@ void work(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             println!(
                 "{} threads turning {loops} times{}, {groups} groups a dispatch, {per_list} dispatches a list, {others} other queues ({} lists of theirs): {lists} lists in {seconds} s, {:.2} ms a list (longest {longest:.1}, {slow} over 90 ms); dispatches sent {sent}, finished {finished}{}",
                 64 * groups,
-                if barriers != 0 { " with group barriers" } else { "" },
+                match barriers {
+                    0 => "",
+                    1 => " with group barriers",
+                    2 => " with group barriers a quarter of the group has left before",
+                    _ => " with group barriers a quarter of the group branches around",
+                },
                 sent_by_others.load(std::sync::atomic::Ordering::Relaxed),
                 total / lists.max(1) as f64,
                 if finished == sent & 0xffff_ffff { "" } else { "  <-- NOT ALL FINISHED" },
