@@ -13,9 +13,16 @@
 # LARP_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs and the
 # debugging switches). LARP_CAFFEINATE=0 lets the Mac sleep during a run.
 # LARP_METAL_PROFILE=<file> writes where the GPU's time goes, by Metal pass.
+# `larp.sh pads` lists the Mac's game pads; LARP_PADS=hid|mfi chooses how
+# Wine takes them (docs/macos.md, "Game pads").
 set -e
 . "$(dirname "$0")/env.sh"
 cd "$ROOT"
+# `larp.sh pads`: the game pads the Mac has and how a run would take them.
+if [ "${1:-}" = pads ]; then
+    larp_pads
+    exit 0
+fi
 if [ "${LARP_DIAGNOSTICS:-0}" = 1 ]; then
     cargo build --quiet --profile diag -p larp --features diagnostics --target "$TARGET"
     larp="$ROOT/target/$TARGET/diag/larp.exe"
@@ -56,6 +63,8 @@ if [ "${1:-}" = run ]; then
     # keeps its GPU memory; a second one on top can run the Mac out of it.
     "$(dirname "$WINE")/wineserver" -k 2>/dev/null || true
     "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
+    # The game pads, as Wine's HID bus is to take them (`env.sh`).
+    larp_pads >&2
     # Metal compiles on every core while the layer makes its pipelines
     # (`metal-compile.m`; LARP_METAL_COMPILE=off leaves Metal as it is).
     if [ -n "$LARP_METAL_SHIM" ] && [ "${LARP_METAL_COMPILE:-max}" != off ]; then

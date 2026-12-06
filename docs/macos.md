@@ -29,6 +29,7 @@ tools/macos/smoke.sh                                  # the stand-in title throu
 tools/macos/smoke.sh --bare                           # the stand-in alone: on a Mac it stops in Rosetta (see 4.2)
 tools/macos/larp.sh config                            # any larp command
 tools/macos/larp.sh run "/path/to/title/game_scarlett_master.exe" --execute
+tools/macos/larp.sh pads                              # the Mac's game pads, and how a run would take them (4.10)
 tools/macos/bench.sh "/path/to/title/game_scarlett_master.exe"   # into the world, measured there (section 6)
 ```
 
@@ -36,7 +37,7 @@ tools/macos/bench.sh "/path/to/title/game_scarlett_master.exe"   # into the worl
 
 Results on the Mac above:
 
-- **Tests:** 288 passed, 0 failed, 17 ignored; the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) pass too.
+- **Tests:** 458 passed, 0 failed, 22 ignored; the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) pass too.
 - **Smoke:** the stand-in title is loaded, patched, bound and run to its end.
 
 ## 3. What the host offers
@@ -105,6 +106,17 @@ The layer makes the title's listed pipelines on a dozen threads, and under D3DMe
 - **Two views of one buffer in one shader.** On D3DMetal a raw load does not see what the same thread just stored through a typed view of the same buffer (the typed view is a texture over the buffer to Metal); the memory itself holds what was stored. One test reads the memory back by copy there. A title program that stores typed and loads raw from the same memory in one invocation would read stale data.
 - **Thread placement** binds nothing on a Mac (Wine shows all cores alike); macOS places threads itself.
 
+### 4.10 Game pads
+
+Wine's HID bus leaves game pads to SDL (the SDL2 2.32.10 this Wine carries), and what SDL reports as a game controller is what XInput, and so the layer, sees. SDL on a Mac takes a pad from Apple's GameController framework when that framework says it supports the pad's HID device, and from IOHID itself otherwise. Two things went wrong with the pad tried here, a GameSir G7 Pro on USB, and `larp.sh` now handles the second:
+
+- **Plugged in, the pad speaks the Xbox protocol** (3537:109c, a vendor-specific interface, class ff/47/d0). macOS has no driver for it there: no HID device, no controller in the GameController framework, and no pad in any XInput slot under Wine. When a host began the Xbox protocol with it over USB (an SDL2 built with libusb, tried outside this repository), the pad came back as an ordinary HID gamepad (3537:1022: six axes, fifteen buttons, a hat) and stayed one until it was unplugged: through a USB reset and through minutes with nothing reading it.
+- **As a HID gamepad the framework claims it and then shows no controller.** SDL therefore reports no joystick at all and XInput sees none. With `SDL_JOYSTICK_MFI=0` SDL takes the pad from IOHID, as a joystick whose buttons it does not know; with a mapping for it (the community table's, `tools/macos/pads.txt`) it is a game controller, and Wine shows XInput a pad in slot 0.
+
+`larp.sh run` looks before it starts Wine (`tools/macos/pads.m`): when the Mac has a HID game pad and the GameController framework shows no controller, it sets `SDL_JOYSTICK_MFI=0`; otherwise SDL is left as it is, so pads the framework does show come as before. `LARP_PADS=hid` or `mfi` decides without looking, and `larp.sh pads` prints what a run would find, with each pad's identifier for a mapping. Mappings come from `tools/macos/pads.txt` and, if the file is there, `gamecontrollerdb.txt` in `LARP_MACOS_HOME`.
+
+With that the title's start screen was answered from the pad and its first scene played with it (sticks and A, by hand). Not checked: the other buttons one by one, the triggers' sides, and rumble. A pad still in its Xbox mode is not found; unplugging puts this one back there (7.4).
+
 ## 5. Switches
 
 | Variable | Default | |
@@ -115,6 +127,7 @@ The layer makes the title's listed pipelines on a dozen threads, and under D3DMe
 | `LARP_UNKNOWN_BUILD` | unset | `1` runs a title the layer has no tables for; only for the stand-in title of `smoke.sh` |
 | `LARP_RESOLUTION` | `1920x1080` in `larp.sh` | the title's output size; `title` for its own |
 | `LARP_METAL_COMPILE` | `max` in `larp.sh` | `off` leaves Metal's compile concurrency alone, `observe` only reports it (4.8) |
+| `LARP_PADS` | `auto` in `larp.sh` | `hid` has SDL take game pads from IOHID (`SDL_JOYSTICK_MFI=0`), `mfi` leaves them to the GameController framework; unset, `larp.sh` looks and chooses (4.10) |
 | `LARP_METAL_PROFILE` | unset | a file for the card's time by kind of work (6.3) |
 | `LARP_DISPATCH_STATS` | unset | a file for the dispatches by host pipeline (6.3) |
 | `LARP_PIPELINE_STATES` | unset | a file, or `stderr`, for a line per graphics pipeline before the host is asked (6.3) |
@@ -190,6 +203,7 @@ What is known about the cause:
 
 ### 7.4 Smaller
 
+- A game pad that speaks only the Xbox protocol on USB (a GameSir G7 Pro when plugged in, 4.10) is not found: macOS has no driver for it, and nothing in the repository starts the protocol with it, which is what moved this pad to its HID mode. Which step of that does it (opening it, claiming its interface, the first packet) is not known.
 - 29 compute programs met after the opening scene do not translate (`malformed shader: no DXIL part`); what they are has not been looked at.
 - `LARP_CARD_TIMES` has only zeros here (section 3), and the one run with it stood still twelve seconds into the world.
 - With `D3DM_MTL4=0` host ray tracing refuses structures (their host size is larger than the range the title gave) and the one run stood still.

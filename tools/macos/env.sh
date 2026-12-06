@@ -69,6 +69,51 @@ if [ -n "${LARP_METAL_PROFILE:-}" ] && { [ ! -f "$LARP_METAL_PROFILE_SHIM" ] || 
         -o "$LARP_METAL_PROFILE_SHIM" "$ROOT/tools/macos/metal-profile.m" || LARP_METAL_PROFILE_SHIM=
 fi
 
+# The tool that tells which game pads the Mac has and whether Apple's
+# GameController framework shows them (`pads.m`), for `larp.sh`.
+LARP_PADS_TOOL="$ROOT/target/macos/larp-pads"
+if [ ! -f "$LARP_PADS_TOOL" ] || [ "$ROOT/tools/macos/pads.m" -nt "$LARP_PADS_TOOL" ]; then
+    mkdir -p "$ROOT/target/macos"
+    /usr/bin/clang -fobjc-arc -O2 -framework IOKit -framework GameController -framework Foundation \
+        -o "$LARP_PADS_TOOL" "$ROOT/tools/macos/pads.m" || LARP_PADS_TOOL=
+fi
+
+# Game pads for the run that follows (docs/macos.md, "Game pads"). Wine's
+# HID bus leaves pads to SDL, and SDL leaves a pad to Apple's GameController
+# framework when that says it supports the pad's HID device. For a pad the
+# framework then does not show, nobody has it and XInput sees none: SDL is
+# told to take pads from IOHID itself (SDL_JOYSTICK_MFI=0) when the Mac has
+# HID pads and the framework shows no controller. LARP_PADS=hid or mfi says
+# which without looking. The pads' button mappings SDL may lack come from
+# `pads.txt` and, if it is there, LARP_MACOS_HOME/gamecontrollerdb.txt.
+# Prints what it found and chose.
+larp_pads() {
+    found=""
+    [ -z "$LARP_PADS_TOOL" ] || found="$("$LARP_PADS_TOOL" 2>/dev/null || true)"
+    [ -z "$found" ] || printf '%s\n' "$found"
+    case "${LARP_PADS:-auto}" in
+        hid) export SDL_JOYSTICK_MFI=0 ;;
+        mfi) ;;
+        *)
+            if [ -z "${SDL_JOYSTICK_MFI:-}" ] && printf '%s\n' "$found" | grep -q '^pad ' &&
+                printf '%s\n' "$found" | grep -q '^gamecontroller 0$'; then
+                export SDL_JOYSTICK_MFI=0
+            fi ;;
+    esac
+    if [ "${SDL_JOYSTICK_MFI:-}" = 0 ]; then
+        echo "pads: taken from IOHID by SDL (SDL_JOYSTICK_MFI=0)"
+    else
+        echo "pads: left to the GameController framework where it supports them"
+    fi
+    if [ -z "${SDL_GAMECONTROLLERCONFIG:-}" ]; then
+        SDL_GAMECONTROLLERCONFIG="$(grep -v '^#' "$ROOT/tools/macos/pads.txt" | grep , || true)"
+        export SDL_GAMECONTROLLERCONFIG
+    fi
+    if [ -z "${SDL_GAMECONTROLLERCONFIG_FILE:-}" ] && [ -f "$LARP_MACOS_HOME/gamecontrollerdb.txt" ]; then
+        export SDL_GAMECONTROLLERCONFIG_FILE="$LARP_MACOS_HOME/gamecontrollerdb.txt"
+    fi
+}
+
 export WINEPREFIX="${WINEPREFIX:-$LARP_MACOS_HOME/wineprefix}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 # No Mono or Gecko prompts in a new prefix, no crash dialog, and D3DMetal's
