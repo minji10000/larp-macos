@@ -420,6 +420,43 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
     }
 }
 
+/// Windows' idle and lowest thread priorities.
+const THREAD_PRIORITY_IDLE: i32 = -15;
+const THREAD_PRIORITY_LOWEST: i32 = -2;
+
+/// The priority a title thread is given for the one it asks, on a Mac
+/// (`lift`): idle becomes lowest.
+fn lifted(priority: i32, lift: bool) -> i32 {
+    if lift && priority == THREAD_PRIORITY_IDLE { THREAD_PRIORITY_LOWEST } else { priority }
+}
+
+/// A title image's priority for a thread: the host's call as it is, but for
+/// idle priority on a Mac. There Wine gives an idle thread macOS's
+/// background class, which the system keeps off the performance cores and
+/// throttles: twelve threads of plain integer work each took 0.82 s at every
+/// priority from lowest to above normal and 8.4 s at idle (an M4 Max, macOS
+/// 27.2, CrossOver Wine 26.3; `docs/macos.md`). On the console, and on a PC,
+/// an idle thread still has a whole core whenever one is free, and work a
+/// title leaves to such threads (it never ends otherwise) is sized for that.
+/// So an idle title thread is made lowest there; `LARP_IDLE_THREADS=1`
+/// passes idle on.
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static LIFT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let lift = *LIFT.get_or_init(|| {
+        larp_core::host::on_macos() && std::env::var("LARP_IDLE_THREADS").as_deref() != Ok("1")
+    });
+    if lift && priority == THREAD_PRIORITY_IDLE {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "thread priority: a title image asks idle priority for a thread; given lowest on macOS, where idle \
+                 is throttled about tenfold (LARP_IDLE_THREADS=1 passes it on)"
+            )
+        });
+    }
+    host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(thread, lifted(priority, lift))
+}
+
 fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
     // (efficiency class, the core's processors)
     let found = classed_cores()?;
@@ -542,13 +579,20 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+        ],
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{
+        CONSOLE_PROCESSORS, Mode, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, largest_cache_mask, lifted, parse_mode,
+    };
     use std::ffi::OsStr;
 
     #[test]
@@ -567,6 +611,16 @@ mod tests {
         let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
         for value in ["", " ", "fre", "freely", "1"] {
             assert_eq!(mode(value), Mode::Fast, "{value:?}");
+        }
+    }
+
+    /// Only idle priority is changed, and only where it is asked (a Mac).
+    #[test]
+    fn an_idle_title_thread_is_made_lowest_only_on_a_mac() {
+        for priority in [-15, -2, -1, 0, 1, 2, 15] {
+            assert_eq!(lifted(priority, false), priority);
+            let want = if priority == THREAD_PRIORITY_IDLE { THREAD_PRIORITY_LOWEST } else { priority };
+            assert_eq!(lifted(priority, true), want);
         }
     }
 
