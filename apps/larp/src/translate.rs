@@ -212,7 +212,11 @@ pub fn run(
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
+            let mut jobs = sources(&data);
+            // `LARP_TRANSLATE_ONLY=<text>`: only the sources whose label (`@offset name`) has it.
+            if let Ok(only) = std::env::var("LARP_TRANSLATE_ONLY") {
+                jobs.retain(|job| job.label().contains(only.trim()));
+            }
             let next = AtomicUsize::new(0);
             let named = AtomicUsize::new(0);
             std::thread::scope(|s| {
@@ -234,8 +238,17 @@ pub fn run(
                                 .then(|| Host::new().ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
                         };
+                        // `LARP_TRANSLATE_SLOW=<ms>`: a line at once for each source that took
+                        // that long, with where it lies, so the programs a cold start waits for
+                        // can be named and timed again alone.
+                        let slow = slow_ms();
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let began = std::time::Instant::now();
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            let ms = began.elapsed().as_millis();
+                            if slow.is_some_and(|slow| ms >= slow) {
+                                println!("SLOW {ms} ms: {}{}", entry.path().display(), job.label());
+                            }
                         }
                         lock(&total).merge(t);
                     });
@@ -319,6 +332,12 @@ pub fn run(
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
     Ok(())
+}
+
+/// `LARP_TRANSLATE_SLOW`: the milliseconds from which a source's translation is said.
+fn slow_ms() -> Option<u128> {
+    static SLOW: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+    *SLOW.get_or_init(|| std::env::var("LARP_TRANSLATE_SLOW").ok().and_then(|v| v.trim().parse().ok()))
 }
 
 fn translate(
