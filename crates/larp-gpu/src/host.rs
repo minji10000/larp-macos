@@ -17585,11 +17585,16 @@ impl Host {
     }
 
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
+    /// Not on a Mac: Apple's D3DMetal names its adapter "AMD Compatibility
+    /// Mode" with AMD's vendor id (`D3DM_VENDOR_ID` changes it), and what
+    /// this asks for is AMD's driver.
     pub(crate) fn is_amd(&self) -> bool {
-        self.adapter
-            .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
-            .is_some_and(|d| d.VendorId == 0x1002)
+        !larp_core::host::on_macos()
+            && self
+                .adapter
+                .as_ref()
+                .and_then(|a| unsafe { a.GetDesc1() }.ok())
+                .is_some_and(|d| d.VendorId == 0x1002)
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).

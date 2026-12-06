@@ -25,6 +25,10 @@ pub fn run(
     let prepared = larp_loader::prepare(&original)?;
     let original_hash = prepared.original_hash.clone();
     let hash = prepared.original_hash.to_hex();
+    // Under Wine, which one and on what: it decides defaults (docs/macos.md).
+    if larp_core::host::on_wine() {
+        println!("host           {}", larp_core::host::describe());
+    }
     let build = larp_game::identify(&hash);
     match build {
         Some(build) => println!("build          {} ({hash})", build.label),

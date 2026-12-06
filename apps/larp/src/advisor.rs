@@ -12,6 +12,12 @@ pub fn check(heap: Option<Option<u32>>) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
+    // On a Mac there is neither an NVIDIA driver profile nor a memory
+    // profile to turn on: D3DMetal's stand-in for NVIDIA's library and
+    // Wine's firmware tables answer for hardware that is not there.
+    if larp_core::host::on_macos() {
+        return;
+    }
 
     // 1. NVIDIA shader heap check
     if let Some(heap_mb) = heap {
