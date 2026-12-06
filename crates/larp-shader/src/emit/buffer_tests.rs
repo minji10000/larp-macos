@@ -449,12 +449,37 @@ mod gpu {
     /// stores; the translation reads a view the program picks from the heap
     /// and does not write as a shader resource), or with `read` a shader
     /// resource view of other memory whose first two dwords are those.
+    /// `back` is the byte of the buffer each case's result is read back
+    /// from: 0, where the programs store it.
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
         read: Option<[u32; 2]>,
+        back: u64,
+    }
+
+    /// Whether the host is Apple's D3DMetal: Wine on macOS (ntdll's
+    /// `wine_get_host_version` names Darwin).
+    fn on_d3dmetal() -> bool {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded; the function fills
+        // two pointers to strings of its own.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            if ntdll.is_null() {
+                return false;
+            }
+            let Some(version) = GetProcAddress(ntdll, c"wine_get_host_version".as_ptr().cast()) else {
+                return false;
+            };
+            let version: unsafe extern "C" fn(*mut *const std::ffi::c_char, *mut *const std::ffi::c_char) =
+                std::mem::transmute(version);
+            let (mut system, mut release) = (std::ptr::null(), std::ptr::null());
+            version(&mut system, &mut release);
+            !system.is_null() && std::ffi::CStr::from_ptr(system).to_bytes() == b"Darwin"
+        }
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -598,7 +623,8 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                let from = typed.map_or(0, |t| t.back);
+                list.CopyBufferRegion(&back, 4 * i as u64, &target, from, 4);
                 list.ResourceBarrier(&[transition(
                     &target,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -753,9 +779,18 @@ mod gpu {
     /// 16 bits through a view of an integer format, unsigned or signed, as
     /// they are; through a float view (`R16G16B16A16_FLOAT`) halves, as
     /// before.
+    ///
+    /// On Apple's D3DMetal the stored memory is read back by the copy that
+    /// follows the dispatch instead of by the program's own raw load: there
+    /// a load through one view of a buffer does not see what the same
+    /// thread stored through another view of it (the typed view is a
+    /// texture over the buffer to Metal, and the raw load read zeros on an
+    /// M4 Max with D3DMetal 4.0 beta 3, while the memory held the 16 bits
+    /// as stored).
     #[test]
     fn d16_data_of_integer_views_picked_from_the_heap_keeps_its_bits() {
         use super::super::{VIEW_INTEGER, VIEW_SIGNED};
+        let by_copy = on_d3dmetal();
         // s7 = 0, the heap address's high half; v_mov_b32 v5, 0: element 0;
         // s[12:15] the descriptor at byte s3 of the view heap.
         let program = |access: [u32; 2], out: [u32; 2]| {
@@ -786,7 +821,8 @@ mod gpu {
                     ("stored", 1u32, store, stores[k], None),
                     ("loaded", 2, load, loads[k], Some(data)),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let back = if by_copy && read.is_none() { 64 + 4 * k as u64 } else { 0 };
+                    let typed = Typed { slot, format, stride, read, back };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
