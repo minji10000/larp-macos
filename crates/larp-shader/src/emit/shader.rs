@@ -1196,7 +1196,14 @@ impl Shader {
             threads: self.host_threads().unwrap_or_default(),
             wave_size: self.wave_size,
         });
-        let hash = [0u8; 20];
+        // The shader hash, as DXC writes it: flags (none), then the MD5 of
+        // the program part. D3D12 on Windows does not read it. Apple's
+        // D3DMetal finds a compiled shader in its cache by this hash and
+        // the shader's length, so with one hash for every program two of
+        // one length ran the code of whichever was compiled first, in this
+        // run or in an earlier one (docs/macos.md).
+        let mut hash = [0u8; 20];
+        hash[4..].copy_from_slice(&container::md5(&dxil));
         let psg1 = container::signature(&self.prims, false);
         let mut parts: Vec<(&[u8; 4], &[u8])> =
             vec![(b"SFI0", &sfi0), (b"ISG1", &isg1), (b"OSG1", &osg1)];
