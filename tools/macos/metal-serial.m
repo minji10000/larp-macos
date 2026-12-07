@@ -1,9 +1,14 @@
 // metal-serial: every Metal 4 pass D3DMetal makes waits for all the work sent to its queue before
 // it, as D3D12 runs a queue: a consumer barrier after every stage at each encoder's start, and
 // every stage in the barriers D3DMetal itself asks for. LARP_METAL_SERIAL=1.
+// LARP_METAL_SERIAL=each also puts a barrier behind every dispatch inside a compute encoder
+// (dispatch, blit and structure stages before the same): Metal 4 may run an encoder's
+// dispatches at once unless a barrier stands between them, D3DMetal makes those barriers of
+// D3D12's, and the console's lists name none (its card runs a list in order).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <crt_externs.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #import <pthread.h>
 
@@ -11,9 +16,9 @@
 #define RENDER_STAGES (MTLStageVertex | MTLStageFragment | MTLStageTile | MTLStageObject | MTLStageMesh)
 #define EVERY_STAGE (COMPUTE_STAGES | RENDER_STAGES)
 
-static IMP was_compute, was_render, was_render_options, was_cq, was_rq;
-static long widened, added;
-static int widen = 1, add = 1;
+static IMP was_compute, was_render, was_render_options, was_cq, was_rq, was_dispatch, was_indirect;
+static long widened, added, behind;
+static int widen = 1, add = 1, each = 0;
 
 static void hook(Class c, SEL sel, IMP ours, IMP *was) {
     Method m = class_getInstanceMethod(c, sel);
@@ -32,12 +37,31 @@ static void my_rq(id encoder, SEL sel, NSUInteger after, NSUInteger before, NSUI
     ((void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger))was_rq)(encoder, sel, after, before, vis);
 }
 
+// A barrier inside the encoder, behind the dispatch just encoded.
+static void behind_it(id encoder) {
+    ((void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger))objc_msgSend)(
+        encoder, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:), COMPUTE_STAGES, COMPUTE_STAGES, MTL4VisibilityOptionDevice);
+    behind++;
+}
+static void my_dispatch(id encoder, SEL sel, MTLSize groups, MTLSize threads) {
+    ((void (*)(id, SEL, MTLSize, MTLSize))was_dispatch)(encoder, sel, groups, threads);
+    behind_it(encoder);
+}
+static void my_indirect(id encoder, SEL sel, MTLGPUAddress buffer, MTLSize threads) {
+    ((void (*)(id, SEL, MTLGPUAddress, MTLSize))was_indirect)(encoder, sel, buffer, threads);
+    behind_it(encoder);
+}
+
 static id my_compute(id cb, SEL sel) {
     id encoder = ((id (*)(id, SEL))was_compute)(cb, sel);
     if (encoder) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             hook(object_getClass(encoder), @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:), (IMP)my_cq, &was_cq);
+            if (each) {
+                hook(object_getClass(encoder), @selector(dispatchThreadgroups:threadsPerThreadgroup:), (IMP)my_dispatch, &was_dispatch);
+                hook(object_getClass(encoder), @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:), (IMP)my_indirect, &was_indirect);
+            }
         });
         if (add && was_cq) {
             ((void (*)(id, SEL, NSUInteger, NSUInteger, NSUInteger))was_cq)(encoder, @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:), EVERY_STAGE, COMPUTE_STAGES, MTL4VisibilityOptionDevice);
@@ -82,7 +106,7 @@ static void *begin(void *unused) {
     }
     for (;;) {
         sleep(20);
-        fprintf(stderr, "metal-serial: %ld barriers added, %ld widened\n", added, widened);
+        fprintf(stderr, "metal-serial: %ld barriers added, %ld widened, %ld behind dispatches\n", added, widened, behind);
     }
     return NULL;
 }
@@ -92,6 +116,7 @@ __attribute__((constructor)) static void start(void) {
     if (!on || !*on || !strcmp(on, "0")) return;
     if (!strcmp(on, "widen")) add = 0;
     if (!strcmp(on, "add")) widen = 0;
+    if (!strcmp(on, "each")) each = 1;
     int argc = *_NSGetArgc();
     char **argv = *_NSGetArgv();
     int ours = 0;
