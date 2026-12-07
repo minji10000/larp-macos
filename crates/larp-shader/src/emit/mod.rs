@@ -169,10 +169,13 @@ pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
+        // (the host is known by now: the cache's key and the first translation ask after
+        // `set_host_counts_as_metal`)
+        let default = if host_counts_as_metal() { lower::LOOP_LIMIT_METAL } else { lower::LOOP_LIMIT };
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(std::env::var("LARP_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(std::env::var("LARP_SHADER_LOOP_LIMIT").ok().as_deref(), default)
         } else {
-            lower::LOOP_LIMIT
+            default
         }
     })
 }
@@ -232,7 +235,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
 /// unreadable or 0.
-fn parse_loop_limit(value: Option<&str>) -> u32 {
+fn parse_loop_limit(value: Option<&str>, default: u32) -> u32 {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
@@ -241,7 +244,7 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
         });
     match parsed {
         Some(n) if n > 0 => n,
-        _ => lower::LOOP_LIMIT,
+        _ => default,
     }
 }
 

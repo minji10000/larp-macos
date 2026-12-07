@@ -834,6 +834,15 @@ struct Span {
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
+/// [`LOOP_LIMIT`] on a host that is Metal ([`super::host_counts_as_metal`]). Metal ends a draw
+/// whose every pixel runs longer than about 50 ms (`kIOGPUCommandBufferCallbackErrorHang`; the
+/// time is a pixel's, not the draw's), and after its second ended command buffer the queue
+/// ignores all work. VIctory-macOS measured both on an M5 Pro with D3DMetal 4.0 beta 3 and
+/// lowered its limit for it: "one lane's 2^20 passes took 60 to 195 ms on an Apple M5 GPU,
+/// where 2^14 take 1 to 3 ms" (its `victory-shader/src/emit/lower.rs`). A loop reaches the limit
+/// where its count comes from data the host has not mirrored yet: the world's first frames.
+pub(super) const LOOP_LIMIT_METAL: u32 = 1 << 14;
+
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
 /// mask is written: structurisation's `active` masks hold only lanes that
