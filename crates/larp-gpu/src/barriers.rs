@@ -1006,6 +1006,16 @@ pub(crate) fn between_unordered(list: &HostList) {
     record(&list.list7, &[global], &[]);
 }
 
+/// A wait of the layer's own behind a dispatch the pipelines' file orders
+/// (`crate::pipeline` `live`, `order`): its compute writes before, anything
+/// after, named by its sync.
+pub(crate) fn after_dispatch(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "wait (ours, behind a dispatch the pipelines' file orders): global compute to all".to_owned());
+    let global = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] };
+    record(&list.list7, &[global], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {

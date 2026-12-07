@@ -15,6 +15,10 @@
 //! list <tag>                when the tag is another than last time: the
 //!                           pipelines the title binds in the next second
 //!                           are logged, in the order of their first bind
+//! order <hash>[,...] | all  a wait of the layer's behind every dispatch
+//!                           of a compute program of these hashes, or of
+//!                           every one: what follows on the list starts
+//!                           when the dispatch has ended
 //! ```
 //!
 //! A listing's lines: how often the pipeline was bound in that second,
@@ -30,6 +34,12 @@ use super::Shader;
 static ANY: AtomicBool = AtomicBool::new(false);
 static SKIP: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Whether the file orders any dispatch, whether it orders all of them, and
+/// the hashes it names.
+static ANY_ORDER: AtomicBool = AtomicBool::new(false);
+static ALL_ORDER: AtomicBool = AtomicBool::new(false);
+static ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 /// Whether a listing is being taken, and what it has so far.
 static LISTING: AtomicBool = AtomicBool::new(false);
 static LISTED: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
@@ -41,33 +51,48 @@ struct Entry {
     host: bool,
 }
 
-/// What the file's text says: the hashes to skip and the listing's tag.
-fn read(text: &str) -> (Vec<String>, Option<String>) {
-    let (mut skip, mut tag) = (Vec::new(), None);
+/// What the file's text says.
+#[derive(Debug, Default, PartialEq)]
+struct Said {
+    skip: Vec<String>,
+    tag: Option<String>,
+    /// The hashes whose dispatches are waited for; `all`: every dispatch.
+    order: Vec<String>,
+    all: bool,
+}
+
+fn read(text: &str) -> Said {
+    let mut said = Said::default();
+    let hashes = |words: std::str::SplitWhitespace<'_>| -> Vec<String> {
+        words
+            .flat_map(|w| w.split(','))
+            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase)
+            .collect()
+    };
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or_default();
         let mut words = line.split_whitespace();
         match words.next().map(str::to_ascii_lowercase).as_deref() {
-            Some("skip") => skip.extend(
-                words
-                    .flat_map(|w| w.split(','))
-                    .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .map(str::to_ascii_lowercase),
-            ),
+            Some("skip") => said.skip.extend(hashes(words)),
+            Some("order") => {
+                said.all |= words.clone().any(|w| w.eq_ignore_ascii_case("all"));
+                said.order.extend(hashes(words));
+            }
             Some("list") => {
                 if let Some(new) = words.next() {
-                    tag = Some(new.to_owned());
+                    said.tag = Some(new.to_owned());
                 }
             }
             _ => {}
         }
     }
-    (skip, tag)
+    said
 }
 
 /// The title's name of a program (`PS_<name>_<hash>_Wrapped`), as its
 /// container holds it.
-fn program_name(container: &[u8]) -> Option<&str> {
+pub(super) fn program_name(container: &[u8]) -> Option<&str> {
     const END: &[u8] = b"_Wrapped";
     let end = container.windows(END.len()).position(|w| w == END)?;
     let start = container[..end].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(0, |i| i + 1);
@@ -84,13 +109,22 @@ pub(crate) fn start() {
         let mut first = true;
         loop {
             let text = std::fs::read(&path).unwrap_or_default();
-            let (skip, tag) = read(&String::from_utf8_lossy(&text));
+            let Said { skip, tag, order, all } = read(&String::from_utf8_lossy(&text));
             {
                 let mut now = SKIP.lock().unwrap_or_else(|e| e.into_inner());
                 if *now != skip {
                     tracing::info!(?skip, "pipelines: skipped from the file");
                     ANY.store(!skip.is_empty(), Relaxed);
                     *now = skip;
+                }
+            }
+            {
+                let mut now = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+                if *now != order || ALL_ORDER.load(Relaxed) != all {
+                    tracing::info!(all, programs = order.len(), "pipelines: dispatches waited for, from the file");
+                    ANY_ORDER.store(all || !order.is_empty(), Relaxed);
+                    ALL_ORDER.store(all, Relaxed);
+                    *now = order;
                 }
             }
             // (What the file holds when the run starts asks for no listing.)
@@ -140,6 +174,19 @@ pub(super) fn skipped(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| skip.contains(&s.hash))
 }
 
+/// Whether the file says that what follows a dispatch of these programs
+/// waits for it.
+pub(super) fn ordered(shaders: &[Arc<Shader>]) -> bool {
+    if !ANY_ORDER.load(Relaxed) {
+        return false;
+    }
+    if ALL_ORDER.load(Relaxed) {
+        return true;
+    }
+    let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    shaders.iter().any(|s| order.contains(&s.hash))
+}
+
 /// A list binds the pipeline at `pipeline`, of these programs; `host`:
 /// whether it has a host pipeline. Counted while a listing is taken.
 pub(super) fn bound(pipeline: usize, shaders: &[Arc<Shader>], host: impl FnOnce() -> bool) {
@@ -159,11 +206,21 @@ mod tests {
 
     #[test]
     fn the_file_names_hashes_to_skip_and_a_listing() {
-        assert_eq!(read(""), (vec![], None));
-        let (skip, tag) = read("skip 34FB51B8A0312E82, 6fad2980c2774c90\nskip nothex,123\n# list 9\nlist 2 # again\nskip a7cfe758751c20aa\n");
-        assert_eq!(skip, ["34fb51b8a0312e82", "6fad2980c2774c90", "a7cfe758751c20aa"]);
-        assert_eq!(tag.as_deref(), Some("2"));
-        assert_eq!(read("skip\nlist\nother 1"), (vec![], None));
+        assert_eq!(read(""), Said::default());
+        let said = read("skip 34FB51B8A0312E82, 6fad2980c2774c90\nskip nothex,123\n# list 9\nlist 2 # again\nskip a7cfe758751c20aa\n");
+        assert_eq!(said.skip, ["34fb51b8a0312e82", "6fad2980c2774c90", "a7cfe758751c20aa"]);
+        assert_eq!(said.tag.as_deref(), Some("2"));
+        assert!(said.order.is_empty() && !said.all);
+        assert_eq!(read("skip\nlist\nother 1\norder"), Said::default());
+    }
+
+    #[test]
+    fn the_file_names_dispatches_to_wait_for() {
+        let said = read("order d511f57ab09c0a90,214CAE4F6E1EF745\norder e622b718b6d9b057 # the average\n");
+        assert_eq!(said.order, ["d511f57ab09c0a90", "214cae4f6e1ef745", "e622b718b6d9b057"]);
+        assert!(!said.all);
+        let said = read("order ALL\n");
+        assert!(said.all && said.order.is_empty());
     }
 
     #[test]
