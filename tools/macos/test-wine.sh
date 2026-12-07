@@ -18,4 +18,8 @@ export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER="$RUNNER_DIR/wine"
 export WINEPREFIX="${LARP_TEST_WINEPREFIX:-$LARP_MACOS_HOME/wineprefix-test}"
 mkdir -p "$(dirname "$WINEPREFIX")"
 larp_native_d3dcompiler
+# D3DMetal reports no ray tracing unless it is asked for (D3DM_SUPPORT_DXR=1),
+# and a test that makes the host device fails on such a device unless the
+# layer is told to go on without (docs/environment-variables.md).
+export LARP_ALLOW_NO_RT="${LARP_ALLOW_NO_RT:-1}"
 cargo test --target "$TARGET" "$@"

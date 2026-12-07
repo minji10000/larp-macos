@@ -77,6 +77,10 @@ if [ "${1:-}" = run ]; then
     # them as before.
     if [ "$D3DM_SUPPORT_DXR" = 0 ]; then
         export LARP_RT_MISS="${LARP_RT_MISS:-1}"
+        # The layer stops on a host device that reports no ray tracing
+        # (exit code 78) unless it is told to run anyway: here it is, the
+        # two stand-ins above take the place of what is dropped.
+        export LARP_ALLOW_NO_RT="${LARP_ALLOW_NO_RT:-1}"
     fi
     # The game pads, as Wine's HID bus is to take them (`env.sh`).
     larp_pads >&2

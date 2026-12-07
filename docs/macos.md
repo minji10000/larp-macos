@@ -221,6 +221,7 @@ In the boat scene the water is then drawn to the camera, with the sky in it and 
 | `LARP_RESOLUTION` | `1920x1080` in `larp.sh` | the title's output size; `title` for its own |
 | `LARP_METAL_COMPILE` | `max` in `larp.sh` | `off` leaves Metal's compile concurrency alone, `observe` only reports it (4.8) |
 | `D3DM_SUPPORT_DXR` | `0` in `larp.sh` | Apple's switch for host ray tracing: `1` turns it on (the title's lighting as it should be, and the faults of 7.1) |
+| `LARP_ALLOW_NO_RT` | `1` in `larp.sh` and `test-wine.sh` without host ray tracing | the layer stops on a host device that reports no ray tracing (exit code 78, since upstream's #1830); `1` has it run anyway, which is the Mac's route: the ambient light (4.17) and the reflections' misses (4.19) stand in for what is dropped |
 | `LARP_LISTS_TOGETHER` | unset | `1` sends a submission's lists in one call (4.11) |
 | `LARP_RT_SHARED` | unset | `1` builds ray-tracing structures in the title's blocks (4.12) |
 | `LARP_HEAPS` | unset | `process` keeps the layer's memory in the process heap, `mimalloc` in the allocator every other host has (4.13) |
