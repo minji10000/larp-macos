@@ -555,6 +555,9 @@ struct Pipeline {
     /// What its programs are to the stand-in for ray-traced indirect light
     /// ([`ambient_role`]), found at the first ask.
     ambient: OnceLock<u8>,
+    /// Whether what follows its dispatches waits for them ([`waited_for`]),
+    /// found at its first dispatch.
+    waited_for: OnceLock<bool>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -676,6 +679,58 @@ pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && (skipped_shader(&pipeline(this).shaders).is_some() || live::skipped(&pipeline(this).shaders))
 }
 
+/// Compute programs what follows on a list must wait for, by the start of
+/// their names, on a host that may run a list's dispatches at once.
+///
+/// The console's card runs a list's dispatches one after the other, and the
+/// title names no barrier between two that depend on each other. Metal 4,
+/// behind D3DMetal, may run the dispatches of one pass at once unless a
+/// barrier stands between them, and D3DMetal makes those of D3D12's only.
+/// Measured on an M4 Max (2026-12-07): the program that clears the
+/// luminance histogram and the one that fills it then overlap, the mean
+/// luminance comes out near nothing, the title's exposure goes to its
+/// greatest, and the picture is white for as long as the scene meters that
+/// way (the scene after the prison, the open water after it). A wait behind
+/// the clear alone gives the picture back; behind the other four programs of
+/// that chain, behind all 750 other compute programs of the scene by groups,
+/// and between passes alone, it does not.
+///
+/// shortcut: one pair that was seen to break, by name. The console's order
+/// is a wait behind every dispatch, which costs two thirds of the frame rate
+/// here (thousands of small dispatches a frame); a wait wherever a dispatch
+/// uses what an earlier one of the list wrote is not there yet.
+const WAITED_FOR: &[&str] = &["ClearHistogram"];
+
+/// Whether `shaders` are a compute pipeline of a program in [`WAITED_FOR`],
+/// on a Mac host.
+fn waited_for(shaders: &[Arc<Shader>]) -> bool {
+    if !larp_core::host::on_macos() {
+        return false;
+    }
+    let found = shaders.iter().find(|s| {
+        s.stage == "compute" && live::program_name(&s.container).is_some_and(|name| WAITED_FOR.iter().any(|w| name.starts_with(w)))
+    });
+    if let Some(s) = found {
+        tracing::info!(
+            hash = %s.hash,
+            name = live::program_name(&s.container).unwrap_or("?"),
+            "dispatch order: what follows this program's dispatches on a list waits for them (Metal may run a pass's dispatches at once)"
+        );
+    }
+    found.is_some()
+}
+
+/// Whether what follows a dispatch of the title's pipeline `this` is to wait
+/// for it: a program of [`WAITED_FOR`], or one the pipelines' file names
+/// (`order`, [`live`]).
+pub(crate) fn is_ordered(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    live::ordered(&p.shaders) || *p.waited_for.get_or_init(|| waited_for(&p.shaders))
+}
+
 /// Starts what lists and skips a running title's pipelines from a file
 /// (`LARP_PIPELINES_FILE`, [`live`]), once the host device is there.
 pub(crate) fn live_start() {
@@ -784,6 +839,7 @@ fn hand_out(
         quad,
         builder,
         ambient: OnceLock::new(),
+        waited_for: OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

@@ -180,6 +180,16 @@ Measured in the first playable scene at 1920x1080, same view (the window) in two
 
 Switches: `LARP_AMBIENT=0` leaves the title's own output (`1` turns the stand-in on on any host without host ray tracing); `LARP_AMBIENT_SKY=off` or `gain,least,power`; `LARP_AMBIENT_LEVEL`, `LARP_AMBIENT_TINT=r,g,b` for the constant light; `LARP_AMBIENT_SHADE=strength,radius,near,tangent`; `LARP_AMBIENT_REFLECT=<part>` (0 leaves reflections alone).
 
+### 4.18 The luminance histogram's clear is waited for
+
+The scene after the prison (a shop at night, with the title's flashback filter) and the open water after it were drawn all white, from their first frame and for as long as they lasted, at an unchanged frame rate and with no error in any log. It was not the ambient light of 4.17 (switched off, on and to nothing in the running scene: white each time), and dropping the scene's passes group by group (`LARP_PIPELINES_FILE`, `skip`) did not clear it.
+
+It is the order of compute dispatches. The console's card runs a list's dispatches one after the other, and the title names no barrier between two that depend on each other. Metal 4 may run the dispatches of one pass at once unless a barrier stands between them, and D3DMetal makes those barriers of D3D12's only. With a barrier behind every dispatch (`tools/macos/metal-serial.m`, `LARP_METAL_SERIAL=each`) both scenes are drawn right, at a third of the frame rate (8.5 to 15 fps: some 4,500 dispatches a frame, many of a compute graph's small operations); switched in the running scene (`LARP_METAL_SERIAL_FILE`), the picture goes white within seconds without it and comes back within seconds with it. Barriers between passes alone (`add widen`) do not help.
+
+Which dispatch: the layer can wait behind the dispatches of chosen programs of a running title (`LARP_PIPELINES_FILE`, `order`: a global barrier, compute before, anything after). Behind every dispatch that way the picture is back as well, so D3D12's barrier is enough. Behind the five programs of the title's exposure metering alone it is back; behind the other 745 compute programs of the scene, by groups (anti-aliasing, sky, lighting, post-processing), it is not. Of the five, one is enough and needed: `ClearHistogramDepthWeightedCS`, which zeroes the luminance histogram before `ComputeSceneHistogramDepthWeightedCS` adds the picture's pixels to it. Overlapped, the histogram loses what was added, the mean luminance comes out near nothing, the exposure goes to its greatest, and since the title lights with the exposure already applied, everything is white.
+
+So on a Mac host what follows a dispatch of a program whose name begins with `ClearHistogram` waits for it (`pipeline.rs`, `WAITED_FOR`): one barrier a frame, and the open-water scene runs at 30 fps as before. That is one pair that was seen to break, not the console's order: other pairs of dispatches may overlap unseen (7.5).
+
 ## 5. Switches
 
 | Variable | Default | |
@@ -309,6 +319,7 @@ What is left is what a single program reads. Metal's shader validation would nam
 
 ### 7.5 Smaller
 
+- A list's compute dispatches may overlap on this host wherever the title names no barrier (4.18): one pair that broke the picture is ordered by name. The console's order, a barrier behind every dispatch, costs two thirds of the frame rate. Not done: a barrier wherever a dispatch reads or writes what an earlier dispatch of its list wrote (a diagnostics build already counts those, `barriers::unordered`); and whether the programs that clear or reset what the next ones fill (ray bins and counts, tile lists, indirect arguments) overlap them too, which could hand a later program a wild count or offset.
 - A game pad that speaks only the Xbox protocol on USB and does not change its mode when a host begins that protocol stays unseen: macOS has no driver for it. (`larp.sh` begins the protocol, 4.10, which is enough for the GameSir G7 Pro tried here; which of its steps does it, the configuration, the claim or the first packet, is not known.)
 - 29 compute programs do not translate (`malformed shader: no DXIL part`): the title's FSR 4 passes (`fsr4_model_v07_fp8_no_scale_pass<n>`), whose containers hold an `ACCC` part and no DXIL (`LARP_SHADER_SAVE_FAILED` wrote them out). Their dispatches are dropped.
 - `LARP_CARD_TIMES` has only zeros here (section 3), and the one run with it stood still twelve seconds into the world.
