@@ -2066,7 +2066,7 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
         // SAFETY: a plain query; the fence and this thread's event.
         unsafe {
             if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                fence_reached(fence, value, event);
             }
         }
     };
@@ -2130,7 +2130,7 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
             if clock.fences[queue].SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                fence_reached(&clock.fences[queue], target, event);
             }
         }
         seen = target;
@@ -7279,7 +7279,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(&host.fences[queue], target, event, "the relay");
                     })
                 };
                 if waited.is_err() {
@@ -9548,7 +9548,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a mip level read back");
+                wait_card(fence, sent, event, "a mip level read back");
                 Ok(())
             })()
         };
@@ -9704,7 +9704,7 @@ impl Host {
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "the relay's fetch");
+                wait_card(&fence, sent, event, "the relay's fetch");
                 drop(waiting);
                 Ok(after)
             })()
@@ -10135,7 +10135,7 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_card(&self.fences[crate::queues::GRAPHICS], value, self.event, "a submission waited for at once");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -11432,10 +11432,11 @@ impl Host {
             unsafe {
                 let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
-                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
+                    self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event).map(|()| value)
                 });
                 match waited {
-                    Ok(()) => {
+                    Ok(value) => {
+                        let fence = &self.fences[crate::queues::GRAPHICS];
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
@@ -11445,7 +11446,7 @@ impl Host {
                         // (the title's watchdog after about 30 s)
                         // and nothing said which lists were on the card.
                         #[cfg(feature = "diagnostics")]
-                        if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                        if !fence_reached_within(fence, value, self.event, 5000) {
                             let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
@@ -11458,13 +11459,13 @@ impl Host {
                                     tracing::warn!("  unfinished list {n} command: {}", note.0.chars().take(6000).collect::<String>());
                                 }
                             }
-                            wait_long(self.event, "a host submission");
+                            wait_long(fence, value, self.event, "a host submission");
                             tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                         }
                         #[cfg(not(feature = "diagnostics"))]
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
-                            WaitForSingleObject(self.event, INFINITE);
+                            fence_reached(fence, value, self.event);
                         }
                         stood(started);
                         working(true);
@@ -14108,16 +14109,72 @@ fn unfinished_flights() {
     say_flights(&flights, "unfinished", 1, false);
 }
 
+/// Fences that reached the value waited for with the event armed for it not set, on a host
+/// where events are not trusted ([`fence_reached_within`]).
+static EVENTS_NOT_SET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Waits up to `limit` milliseconds for `fence` to reach `value`, with `event` armed for it
+/// (`SetEventOnCompletion`); whether it did.
+///
+/// On Windows and under Proton the event is the wait. Under Wine on macOS it is only a hint:
+/// Apple's D3DMetal can bring a fence to a value without ever setting the event armed for it
+/// (measured on D3DMetal 4.0 beta 3 by two other ports of this layer, VIctory-macOS and MacBox
+/// GDK, whose waits read the fence again every few milliseconds for it), and a wait with no end
+/// then stands for good with nothing said by the card: `stall: no frame begun for 20 s` with
+/// the relay thread in `CardWait`, as two runs of ours ended (docs/macos.md, 7.2). So there
+/// the wait wakes every 2 ms (16 ms once it has waited 128 ms) and reads the fence itself. An
+/// event set late, for a value waited for before, ends nothing early: the value is read again.
+fn fence_reached_within(fence: &ID3D12Fence, value: u64, event: HANDLE, limit: u32) -> bool {
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    static POLLED: OnceLock<bool> = OnceLock::new();
+    let polled = *POLLED.get_or_init(|| {
+        let polled = larp_core::host::on_macos() && std::env::var("LARP_FENCE_EVENTS").as_deref() != Ok("trust");
+        if polled {
+            tracing::info!("card waits: the fence is read every few milliseconds, its event is not waited for alone (D3DMetal can reach a value without setting it; LARP_FENCE_EVENTS=trust undoes it)");
+        }
+        polled
+    });
+    if !polled {
+        // SAFETY: an event of ours.
+        return unsafe { WaitForSingleObject(event, limit) } != WAIT_TIMEOUT;
+    }
+    let started = std::time::Instant::now();
+    let mut slept = false;
+    loop {
+        // SAFETY: a plain query (a removed device's fences read as all ones).
+        if unsafe { fence.GetCompletedValue() } >= value {
+            // SAFETY: an event of ours; taken if it was set, so that it wakes no later wait.
+            if slept && unsafe { WaitForSingleObject(event, 0) } == WAIT_TIMEOUT {
+                let n = EVENTS_NOT_SET.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n.is_power_of_two() && n >= 64 {
+                    tracing::info!(n, value, "card waits: a fence reached its value and its event was not set");
+                }
+            }
+            return true;
+        }
+        let waited = started.elapsed().as_millis();
+        if limit != INFINITE && waited >= u128::from(limit) {
+            return false;
+        }
+        // SAFETY: an event of ours.
+        slept = unsafe { WaitForSingleObject(event, if waited < 128 { 2 } else { 16 }) } == WAIT_TIMEOUT;
+    }
+}
+
+/// [`fence_reached_within`] with no limit.
+fn fence_reached(fence: &ID3D12Fence, value: u64, event: HANDLE) {
+    fence_reached_within(fence, value, event, INFINITE);
+}
+
 /// Diagnostics: the rest of a wait for the card that already took long, in
 /// 1 s slices; a removed host device ends the run here. With vkd3d-proton's
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
 /// removed device's fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
 #[cfg(feature = "diagnostics")]
-fn wait_long(event: HANDLE, what: &str) {
+fn wait_long(fence: &ID3D12Fence, value: u64, event: HANDLE, what: &str) {
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if fence_reached_within(fence, value, event, 1000) {
             return;
         }
         // SAFETY: a plain query.
@@ -14135,25 +14192,23 @@ fn wait_long(event: HANDLE, what: &str) {
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+fn wait_card(fence: &ID3D12Fence, value: u64, event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if fence_reached_within(fence, value, event, 10_000) {
             return;
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
         unfinished_flights();
-        wait_long(event, what);
+        wait_long(fence, value, event, what);
         tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
     }
     #[cfg(not(feature = "diagnostics"))]
     {
         let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+        fence_reached(fence, value, event);
     }
 }
 

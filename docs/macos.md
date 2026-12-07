@@ -144,6 +144,12 @@ Measured with `larp translate` on the 244 `CS_RaytracingResolve_b1139868` progra
 
 One thread alone takes the same time either way (16 programs: 19.3 s and 19.4 s).
 
+### 4.14 A wait for the card reads its fence again
+
+The layer waits for the card by arming an event at a fence value (`SetEventOnCompletion`) and waiting for the event with no end. Under D3DMetal 4.0 beta 3 a fence can reach its value without the event ever being set: two other ports of this layer found it and read the fence again for it. VIctory's wait says so in a comment, as 3r1 MetalBridge's `graphics-wave13.9.4-fence-wait.patch` carries it: "Under D3DMetal a submission can complete without setting its event (`pragyaangaur/VIctory-macOS#50`), and an `INFINITE` wait then hangs the run"; it polls every second, and 3r1 every 8 ms. MacBox GDK (`gdk-gpu/src/host.rs`, `Host::wait_for`): "Under D3DMetal a submission's work can finish without its event ever being set". A wait like the layer's then stands for good with nothing said by the card, which is how two runs here ended: `stall: no frame begun for 20 s` with the relay thread in `CardWait` and no GPU error (7.2).
+
+So under Wine on macOS every such wait (`fence_reached_within` in `crates/larp-gpu/src/host.rs`: the relay, a submission waited for at once, a synchronous submission, the read-backs, the card's clock) wakes every 2 ms, 16 ms once it has waited 128 ms, and reads the fence itself; the event only wakes it sooner. The log counts the times a fence had reached its value with the event not set (`card waits: a fence reached its value and its event was not set`). `LARP_FENCE_EVENTS=trust` waits for the event alone, as on other hosts.
+
 ## 5. Switches
 
 | Variable | Default | |
@@ -158,6 +164,7 @@ One thread alone takes the same time either way (16 programs: 19.3 s and 19.4 s)
 | `LARP_LISTS_TOGETHER` | unset | `1` sends a submission's lists in one call (4.11) |
 | `LARP_RT_SHARED` | unset | `1` builds ray-tracing structures in the title's blocks (4.12) |
 | `LARP_HEAPS` | unset | `process` keeps the layer's memory in the process heap, `mimalloc` in the allocator every other host has (4.13) |
+| `LARP_FENCE_EVENTS` | unset | `trust` waits for a fence's event alone, without reading the fence again (4.14) |
 | `LARP_INSERT_LIBRARIES` | unset | libraries of one's own for the title's process (a tracer); `larp.sh` puts them into `DYLD_INSERT_LIBRARIES`, which macOS hands on through no shell |
 | `LARP_SHADER_SAVE_FAILED` | unset | a folder for the title's shader containers that do not translate |
 | `LARP_PADS` | `auto` in `larp.sh` | `hid` has SDL take game pads from IOHID (`SDL_JOYSTICK_MFI=0`), `mfi` leaves them to the GameController framework; unset, `larp.sh` looks and chooses (4.10) |
