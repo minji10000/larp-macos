@@ -150,6 +150,14 @@ The layer waits for the card by arming an event at a fence value (`SetEventOnCom
 
 So under Wine on macOS every such wait (`fence_reached_within` in `crates/larp-gpu/src/host.rs`: the relay, a submission waited for at once, a synchronous submission, the read-backs, the card's clock) wakes every 2 ms, 16 ms once it has waited 128 ms, and reads the fence itself; the event only wakes it sooner. The log counts the times a fence had reached its value with the event not set (`card waits: a fence reached its value and its event was not set`). `LARP_FENCE_EVENTS=trust` waits for the event alone, as on other hosts.
 
+### 4.15 A translated loop stops after 2^14 passes
+
+The translator leaves a loop after a fixed number of passes (2^20 elsewhere), because a console loop whose count comes from data the host does not hold yet can run without end. VIctory-macOS measured on an M5 Pro with D3DMetal 4.0 beta 3 that Metal ends a draw whose every pixel runs longer than about 50 ms (`kIOGPUCommandBufferCallbackErrorHang`; a pixel's time, not the draw's; a compute dispatch of 29 s was not ended, which agrees with `order.exe kill` here), and that "one lane's 2^20 passes took 60 to 195 ms on an Apple M5 GPU, where 2^14 take 1 to 3 ms". On a host that counts as Metal the limit is therefore 2^14 (`lower::LOOP_LIMIT_METAL`), as in that project and the native ports built on it. It is part of the translation and of its cache's key.
+
+### 4.16 Mesh pairs over Metal's limit are pruned, or refused by the layer
+
+D3DMetal makes a mesh pipeline whose outputs Metal counts over 32,768 bytes and fails only when Metal first compiles it for a draw (283 lines of "Total mesh size ... exceeds the maximum mesh size allowed" in one run). VIctory-macOS traced a world start that never completes, with no GPU error, to the submission that holds such a pipeline's indirect mesh draws (its #172) and refuses them in the layer; MacBox GDK does the same. So here, on a host that counts as Metal, a mesh program over the limit by Metal's layout (`emit::mesh_metal_bytes`) is linked against its pixel stage with upstream's open pull request #1597 (the outputs the pixel stage does not declare are left out), and a pair still over the limit is refused by the layer and its draws dropped (`pipeline/mesh_prune.rs`, `over_metal_limit`). D3DMetal sees none of them now. In the first run with it the linking fitted none: of 1,050 refusals (a pair is refused again each time it is asked for) every one that was logged, the first three and each 50th, had not been pruned, at 33,792 to 40,960 bytes. Their pixel stages declare every output; what would fit them is in 7.3 and 9.
+
 ## 5. Switches
 
 | Variable | Default | |
@@ -290,3 +298,34 @@ VIctory-macOS, whose translator and GPU host share ancestry with this layer's, d
 - Reserved (tiled) buffers stay off under Wine (`LARP_WINE_NO_SPARSE`), as on Linux; D3DMetal reports tier 2 and they may work.
 - Controllers (Wine's bus and SDL), the window and full screen, audio, and the upscalers' Windows libraries (MetalFX behind D3DMetal's DLSS interface, `D3DM_ENABLE_METALFX`, would let the title render smaller for the same output).
 - Play past the first scene.
+
+## 9. What the other Mac ports of this layer found
+
+The tracker https://metalwatch-vi.github.io/ lists some thirty Mac ports for the title; most are built on VIctory, a code base of the same structure as this one, and several go through D3DMetal 4.0 beta 3 as we do. Their code, notes, issues and pull requests were read on 2026-12-07 for what bears on section 7. Five repositories were blocked on GitHub that day by a takedown, among them VIctory-macOS, Halfwave's fork and Ahmet's; they were read only as far as copies already on this Mac and live projects carrying the same code go, and nothing of them was fetched from archives. What follows is theirs, not measured here unless it says so.
+
+**D3DMetal 4.0 beta 3, as they measured it**
+
+| what | who, on what | here |
+|---|---|---|
+| A fence can reach its value with its event never set | VIctory (#50), 3r1 MetalBridge, MacBox GDK | taken: 4.14. Seen here: 8,192 of 146,729 waits in one run found the fence at its value with the event not set |
+| A draw whose every pixel runs longer than about 50 ms is ended as a hang; a compute dispatch never is (29 s) | VIctory-macOS, M5 Pro | taken: 4.15. The compute half agrees with `order.exe kill` |
+| After its second ended command buffer a queue ignores all work (`SubmissionsIgnored`), presents too; a new queue on the same device, and a new swap chain on it, run again | VIctory-macOS, 7 of 7 runs; with page faults on an M2 Pro the queue was replaced 8 times in 104 s and the picture kept updating | not taken yet: every submission would end with a list that copies its number to read-back memory, and a queue whose mark does not land twice is replaced |
+| A mesh pipeline over 32 KiB that is made hangs the queue for good | VIctory-macOS #172 (M5 Max), MacBox GDK | taken: 4.16 |
+| Lists submitted while another thread fills a new view heap with null views lose their views: reads give zeros, stores are dropped | VIctory-macOS #31: 62 failures in 100 test runs, none with submissions held off during the fill | not taken yet: `HostHeap::fill_null` fills the same way with nothing held |
+| Command buffers do not keep what they name alive: an object released while committed work names it is walked by the driver | xcl-mac PR #4: 3 of 3 world loads ended in a kernel panic, 0 of 10 with every released object (heaps, descriptor heaps, pipelines, signatures) held until each queue passed a mark and 100 ms more; MacBox PR #3 | open: `host::retire` holds resources until the submissions running have finished; pipelines and heaps were not audited |
+| A view slot changed to a texture made a moment ago, while lists handed in before it still run, is a page fault | measured on an RX 7900 XTX (`VICTORY_SHOW_AFTER`); not measured on a Mac by anyone | open; a run that settles every submission would test it |
+| `WriteBufferImmediate` writes nothing; timestamp queries are not there; a read-back heap is copied where a custom-heap buffer is mapped directly | VIctory-macOS, 3r1 | not checked |
+| 64-bit atomics on typed views leave the texels at zero, and a lock emulated around them can run a render pass for seconds (the system's report then says `MMU interrupt`) | MacBox GDK, BareMetalVI | open: the translator emits such atomics |
+| With Wine's MSync a run can freeze with the title's main thread in a wait and D3DMetal idle | 3r1, macOS 27.2.1: 3 of 4 runs, 0 of 1 without | open: our Wine runs with MSync |
+| An unsigned Wine loader makes MetalFX's temporal scaler time the GPU out | MacBox GDK PR #29 | our loader is unsigned (`codesign` says so); MetalFX is not used here |
+| macOS 26.6.2 hangs the queue in 9 of 9 runs where 27.2.1 does in none | VIctory-macOS #928, M4 Pro | we are on 27.2.1 |
+
+**Light without host ray tracing.** No port on the tracker uses host ray tracing through D3DMetal; one that tried calls it experimental ("non-watertight edges"). What they do instead: the rays answer "miss" and a small pass right after the title's `CS_ScreenProbes_TemporalResolve` overwrites the diffuse light with an estimate from the title's own `CS_CacheScreenSpaceRadiance` of the frame before, or with a level that follows the sky (`ambient.rs` in VIctory-macOS, Darner, MetVL and the native ports, GPL-3.0; a few small dispatches a frame). Or the title's own BVH builder and its walks run as compute (52 or 53 programs; 8 ms of GPU time a frame for the builder and 19 to 26 for the walks on an M4 Pro and an M5; off by default in the native ports, where it crashes at world entry). The first is the direct way to lit rooms here with `D3DM_SUPPORT_DXR=0`.
+
+**Mesh programs over Metal's limit (7.3).** Every port that fits them does it by linking the mesh program to its pixel program: outputs and end channels the pixel shader does not read are left out (Darner `mesh_link.rs`, by the pixel shader's usage masks: "all 85 pairs ... fit that way"); elements that share a register become one and an element read with a gap becomes its read parts (VIctory-macOS, MacBox GDK); clip distances every export writes as a non-negative constant are left out (MacBox GDK `idle_clip`: the case of our last eleven). BareMetalVI needs no link for the rest: it draws such a program in four passes, each leaving out another block of vertices, so that each triangle is drawn once.
+
+**Corner values in pixel shaders (7.4).** Nobody gets `GetAttributeAtVertex` through Metal; D3DMetal runs such a pipeline as a no-op. For vertex-shader pipelines a generated geometry shader passes P1 - P0 and P2 - P0 on as flat inputs (`emit/deltas.rs` in VIctory-macOS, MacBox GDK, VIvid); mesh pipelines are refused or get the provoking vertex's value.
+
+**Speed that would carry over.** The 16-bit float narrowing with one add in place of the denormal branch, exact over all inputs (BareMetalVI `narrow16`: GPU 95-118 to 78-92 ms a frame there; the code here is the long form). Resource barriers batched, because each ends a Metal encoder, and the layer's argument clamps hoisted ahead of a list (6,917 encoders a frame in one trace). The AMD-only instructions of the title rewritten where they first trap (about 3,000 traps a frame there). Their frame rates are not ahead of this branch's: the 20 to 41 fps on the tracker are at 720p or half render scale with rays missing.
+
+**Two things to check in this layer's own code**, found by comparison: the mesh clamp makes a record of (n, 0, 0) empty (`indirect.rs`; MacBox GDK #66 had black sand from the same line and runs n groups), and upstream's open pull request #1482 bounds the ray query's `Proceed` loop, which has no end today.
