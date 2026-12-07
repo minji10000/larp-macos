@@ -923,14 +923,24 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
-        if mesh.is_some() {
+        if let Some(ms) = mesh {
+            let ms_base = code(0);
+            let ps_code = code(1);
+            let pruned_ms = super::mesh_prune::pruned_mesh(ms, dxil(0), dxil(1), &shaders);
+            let ms_code = match pruned_ms.as_deref() {
+                Some(pruned) => D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: pruned.as_ptr().cast(),
+                    BytecodeLength: pruned.len(),
+                },
+                None => ms_base,
+            };
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            let name = super::blobs::name("mesh triangles", &root_blob, &[pruned_ms.as_deref().unwrap_or(dxil(0)), dxil(1)], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             record_state("mesh", dxil(1), &shaders, &state);
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
