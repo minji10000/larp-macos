@@ -925,24 +925,26 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if let Some(ms) = mesh {
             let ms_base = code(0);
-            let ps_code = code(1);
-            let pruned_ms = super::mesh_prune::pruned_mesh(ms, dxil(0), dxil(1), &shaders);
-            let ms_code = match pruned_ms.as_deref() {
-                Some(pruned) => D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: pruned.as_ptr().cast(),
-                    BytecodeLength: pruned.len(),
-                },
-                None => ms_base,
-            };
-            if super::mesh_prune::over_metal_limit(pruned_ms.as_deref().unwrap_or(dxil(0)), pruned_ms.is_some(), &shaders) {
+            let ps_base = code(1);
+            // The title's pixel stage, and whether its quad mask variant runs.
+            let pixel = find("pixel").map(|ps| (&**ps, quad));
+            let pruned = super::mesh_prune::pruned_mesh(ms, pixel, dxil(0), dxil(1), &shaders);
+            // The two stages as the host gets them, as bytes: for the limit,
+            // the pipeline's name on disk and the record of its state.
+            let ms_bytes: &[u8] = pruned.as_ref().map_or(dxil(0), |p| &p.mesh);
+            let ps_bytes: &[u8] = pruned.as_ref().and_then(|p| p.pixel.as_deref()).unwrap_or(dxil(1));
+            let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+            let ms_code = pruned.as_ref().map_or(ms_base, |p| bytecode(&p.mesh));
+            let ps_code = pruned.as_ref().and_then(|p| p.pixel.as_deref()).map_or(ps_base, bytecode);
+            if super::mesh_prune::over_metal_limit(ms_bytes, pruned.is_some(), &shaders) {
                 return None;
             }
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[pruned_ms.as_deref().unwrap_or(dxil(0)), dxil(1)], &state);
+            let name = super::blobs::name("mesh triangles", &root_blob, &[ms_bytes, ps_bytes], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            record_state("mesh", dxil(1), &shaders, &state);
+            record_state("mesh", ps_bytes, &shaders, &state);
             let pso = match mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).

@@ -162,6 +162,8 @@ D3DMetal makes a mesh pipeline whose outputs Metal counts over 32,768 bytes and 
 
 The size must be counted in the order of the program's elements, which the translated program's `PSV0` part has; its `OSG1` part has the same rows sorted by register. As first written the check read `OSG1`, so it counted every program that 4.6 had put in a smaller order as large as before and refused its pipelines too: 1,050 refusals a start in place of some 250 to 300, and the characters' clothing, which 4.6 had brought back, was black again in the runs made with that check, all on 2026-12-07 (found the same day from a pair counted at 34,816 bytes whose elements take 31,744). `mesh_link::psv_outputs` reads the elements now.
 
+A pair over the limit whose pixel stage declares everything is then linked by what the pixel stage reads (7.3), and only what is still over after that is refused.
+
 ### 4.17 An ambient light where no host ray tracing runs
 
 The title lights what the sun does not reach with probes it fills by tracing rays. With `D3DM_SUPPORT_DXR=0` those programs' dispatches are dropped, the program that resolves the probes (`CS_ScreenProbes_TemporalResolve_*`) reads what was never written, and rooms were black but for their windows.
@@ -297,7 +299,7 @@ What is left is what a single program reads. Metal's shader validation would nam
 
 143 mesh programs are over Metal's 32,768 bytes even in their smallest order (4.6), at 260 to 292 bytes a vertex against the 256 that fit: 282 of a run's pipelines are still refused, and their draws dropped. They are variants of the character, mirror-reflection and lit-transform families (`PedTransform*Fire`, `*_Decals`, `MirrorReflectionPedTransform*`, `TransformLit`), not the common ones. What each needs, counted over the 173 such pairs of mesh and pixel program in a run's pipelines:
 
-- **119 fit once the outputs the pixel shader never reads are left out.** That takes a mesh program translated for the pixel shader it is paired with (the layer translates each program alone today), as VIctory-macOS links them (`victory-shader/src/emit/lower/mesh.rs`).
+- **119 fit once the outputs the pixel shader never reads are left out.** Done (2026-12-07): on a host that counts as Metal, a pair still over the limit is translated anew, the mesh program without the arbitrary outputs its pixel program reads no component of, and the pixel program without those inputs (`emit::link_mesh_read`, `pipeline/mesh_prune.rs` `link_read`; the idea is VIctory-macOS's `translate_linked`, the code is upstream's pull request #1597 taken one step further). What is left is put in its smallest order again. In the first start with it over a hundred pairs were linked (33,792 or 34,816 bytes down to 30,720 or 31,744), D3DMetal took every one of their pipelines, and over fifty pairs were still over the limit and refused: the two kinds below.
 - **43 more fit when the unread channels at an element's ends are trimmed too**, which both stages must then declare alike.
 - **11 need more** (`TransformLit` with `TexturedDeferred`): they fit without their clip distances, which cost 20 bytes a vertex. VIctory-macOS leaves out the distances such a program writes as constants that never clip.
 

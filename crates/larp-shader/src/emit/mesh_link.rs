@@ -245,6 +245,9 @@ fn scoped_translate(source: &[u8], inputs: Vec<SigElement>) -> Result<HostShader
 }
 
 pub(super) fn apply(shader: &mut Shader) -> Result<(), &'static str> {
+    if shader.pixel && UNREAD_OUT.get() {
+        return unread_inputs_out(shader);
+    }
     INPUTS.with_borrow(|scope| match scope {
         Some(inputs) if shader.mesh.is_some() => link_outputs(shader, inputs),
         _ => Ok(()),
@@ -266,9 +269,122 @@ fn link_outputs(shader: &mut Shader, inputs: &[SigElement]) -> Result<(), &'stat
         });
         map
     };
-    let vertex = prune(&mut shader.outputs);
-    let primitive = prune(&mut shader.prims);
+    let mut vertex = prune(&mut shader.outputs);
+    let mut primitive = prune(&mut shader.prims);
+    // On a host that counts as Metal, what is left is put in the order in which it is smallest
+    // again: the order chosen for all the outputs (`mesh_size::fit`, before the program was
+    // lowered) need not be the smallest for those that stay.
+    if super::host_counts_as_metal()
+        && let Some(mesh) = shader.mesh
+    {
+        let (was_vertex, was_primitive) = (shader.outputs.clone(), shader.prims.clone());
+        if super::mesh_size::fit(&mut shader.outputs, &mut shader.prims, mesh.max_vertices, mesh.max_primitives).is_some() {
+            let moved = |map: &mut Vec<Option<(u32, u8)>>, was: &[SigElement], now: &[SigElement]| {
+                for (at, _) in map.iter_mut().flatten() {
+                    let element = was.get(*at as usize).ok_or("a mesh output outside its signature")?;
+                    let place = now.iter().position(|e| e == element).ok_or("a mesh output lost in its new order")?;
+                    *at = place as u32;
+                }
+                Ok::<(), &'static str>(())
+            };
+            moved(&mut vertex, &was_vertex, &shader.outputs)?;
+            moved(&mut primitive, &was_primitive, &shader.prims)?;
+        }
+    }
     shader.m.link_signature_ops(&vertex, &primitive)
+}
+
+thread_local! {
+    /// While [`link_mesh_read`] translates the pixel program: its arbitrary inputs with no
+    /// component read are left out of its signature ([`unread_inputs_out`]).
+    static UNREAD_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a pixel program keeps input `i`: a system value, or an arbitrary element it reads a
+/// component of.
+fn read(i: &SigElement) -> bool {
+    i.kind != 0 || i.usage != 0
+}
+
+/// Leaves the arbitrary inputs a lowered pixel program reads no component of out of its
+/// signature, and renumbers its reads of the others.
+fn unread_inputs_out(shader: &mut Shader) -> Result<(), &'static str> {
+    let mut map = Vec::with_capacity(shader.inputs.len());
+    let mut next = 0;
+    shader.inputs.retain(|i| {
+        let keep = read(i);
+        map.push(keep.then_some(next));
+        next += u32::from(keep);
+        keep
+    });
+    shader.m.link_input_ops(&map)
+}
+
+/// The inputs the translated pixel program `pixel` reads ([`read`]), as [`keep_declared`]
+/// takes them. `ISG1` holds, beside each element's components, those the program reads
+/// (`container::signature`).
+fn read_inputs(pixel: &[u8]) -> Result<Vec<SigElement>, ShaderError> {
+    let c = Container::parse(pixel)?;
+    let part = c
+        .part(FourCC::ISG1)
+        .ok_or(ShaderError::Malformed("missing pixel ISG1"))?
+        .data;
+    let base = u32_at(part, 4)? as usize;
+    let mut inputs = super::signature(part)?;
+    for (n, i) in inputs.iter_mut().enumerate() {
+        let reads = *part.get(base + 32 * n + 25).ok_or(ShaderError::Malformed("truncated"))?;
+        i.usage = reads >> i.col;
+    }
+    inputs.retain(read);
+    Ok(inputs)
+}
+
+/// Translates a mesh program and its pixel program anew for each other, with every arbitrary
+/// element the pixel program reads no component of left out of both: of the mesh program's
+/// outputs and of the pixel program's inputs. System values stay in both. `mesh` and `pixel`
+/// are the console's containers, `translated` the pixel program's translation as it stands
+/// (what it reads is taken from it), `quad` whether that is its quad mask variant.
+///
+/// For a pair Metal counts over its limit of mesh outputs whose pixel stage declares every
+/// output ([`link_mesh_declared`] then leaves all of them in). An error where the two do not
+/// come out matching: an input the pixel program still declares that the mesh program does
+/// not write to the same register.
+pub fn link_mesh_read(
+    mesh: &[u8],
+    pixel: &[u8],
+    translated: &[u8],
+    quad: bool,
+) -> Result<(HostShader, HostShader), ShaderError> {
+    const MISMATCH: ShaderError =
+        ShaderError::Unsupported { offset: 0, what: "a linked mesh and pixel pair whose signatures do not match" };
+    let linked_mesh = scoped_translate(mesh, read_inputs(translated)?)?;
+    let linked_pixel = {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                UNREAD_OUT.set(false);
+            }
+        }
+        UNREAD_OUT.set(true);
+        let _restore = Restore;
+        if quad { super::translate_quad_masked(pixel) } else { super::translate(pixel) }?
+    };
+    let m = Container::parse(&linked_mesh.dxil)?;
+    let written = [outputs(&m, FourCC::OSG1)?, outputs(&m, FourCC::PSG1)?].concat();
+    let p = Container::parse(&linked_pixel.dxil)?;
+    for input in outputs(&p, FourCC::ISG1)?.iter().filter(|i| i.kind == 0) {
+        let matched = written.iter().any(|o| {
+            o.kind == 0
+                && o.index == input.index
+                && o.name.eq_ignore_ascii_case(&input.name)
+                && (o.row, o.col) == (input.row, input.col)
+                && o.cols >= input.cols
+        });
+        if !matched {
+            return Err(MISMATCH);
+        }
+    }
+    Ok((linked_mesh, linked_pixel))
 }
 
 #[cfg(test)]
@@ -330,6 +446,37 @@ mod tests {
             (0..7).map(|i| d[8 + 32 * i + 20..8 + 32 * i + 25].to_vec()).collect()
         };
         assert_eq!(rows(&mesh(&by_register)), rows(&mesh(&fitted)));
+    }
+
+    /// What a pixel program reads is taken from its `ISG1`: every system value, and each
+    /// arbitrary element with a component read, wherever in its register the element starts.
+    #[test]
+    fn read_inputs_are_the_system_values_and_the_elements_read() {
+        let el = |name: &str, index: u32, kind: u8, row: u32, col: u8, cols: u8, usage: u8| SigElement {
+            row: Some(row),
+            col,
+            cols,
+            usage,
+            ..sig(name, index, kind)
+        };
+        let inputs = [
+            el("SV_Position", 0, 3, 0, 0, 4, 0),
+            el("COLOR", 0, 0, 1, 0, 4, 0),
+            el("TEXCOORD", 0, 0, 2, 0, 3, 0b101),
+            el("TEXCOORD", 9, 0, 2, 3, 1, 0b1),
+            el("TEXCOORD", 4, 0, 3, 2, 2, 0),
+        ];
+        let part = container::signature(&inputs, true);
+        let pixel = container::build(&[(b"ISG1", part.as_slice())]);
+        let read: Vec<(String, u32, u8)> = read_inputs(&pixel).unwrap().into_iter().map(|i| (i.name, i.index, i.usage)).collect();
+        assert_eq!(
+            read,
+            [("SV_Position".to_owned(), 0, 0), ("TEXCOORD".to_owned(), 0, 0b101), ("TEXCOORD".to_owned(), 9, 0b1)]
+        );
+        // What the mesh stage then keeps: its system values and the outputs read.
+        let kept = read_inputs(&pixel).unwrap();
+        assert!(keep_declared(&sig("TEXCOORD", 9, 0), &kept) && keep_declared(&sig("SV_ClipDistance", 0, 6), &kept));
+        assert!(!keep_declared(&sig("COLOR", 0, 0), &kept) && !keep_declared(&sig("TEXCOORD", 4, 0), &kept));
     }
 
     #[test]

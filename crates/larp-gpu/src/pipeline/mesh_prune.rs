@@ -12,17 +12,40 @@ use larp_shader::emit::{self, HostShader};
 
 use super::Shader;
 
+/// What a mesh pipeline is made with in place of its stages' base
+/// translations ([`pruned_mesh`]).
+#[derive(Clone)]
+pub(crate) struct Pruned {
+    pub(crate) mesh: Arc<[u8]>,
+    /// The pixel stage, where the two were translated anew for each other
+    /// ([`link_read`]); `None` keeps its base translation.
+    pub(crate) pixel: Option<Arc<[u8]>>,
+    /// The output bytes it saves, by D3D12's count.
+    savings: u64,
+}
+
 /// The mesh stage relinked to write only the outputs the pixel stage
 /// declares, when that saves bytes and leaves the bindings and the stage
 /// contract as they were; `None` keeps the base translation. Pipelines that
 /// differ only in state share a pair: each pair is linked once per run.
-pub(crate) fn pruned_mesh(ms: &Shader, ms_bytes: &[u8], ps_bytes: &[u8], shaders: &dyn std::fmt::Debug) -> Option<Arc<[u8]>> {
+///
+/// On a host that is Metal, a pair it still counts over its limit of mesh
+/// outputs is linked by what the pixel stage reads ([`link_read`]): `ps` is
+/// the pixel stage and whether its quad mask variant runs.
+pub(crate) fn pruned_mesh(
+    ms: &Shader,
+    ps: Option<(&Shader, bool)>,
+    ms_bytes: &[u8],
+    ps_bytes: &[u8],
+    shaders: &dyn std::fmt::Debug,
+) -> Option<Pruned> {
     if ms_bytes.is_empty() || ps_bytes.is_empty() {
         return None;
     }
     // (a host that is Metal and counts this program over its limit: pruned whatever the
     // switch says, or its pipeline cannot be made at all)
-    if !emit::mesh_declared_prune_enabled() && !emit::mesh_over_metal_limit(ms_bytes) {
+    let over = emit::mesh_over_metal_limit(ms_bytes);
+    if !emit::mesh_declared_prune_enabled() && !over {
         return None;
     }
     let pair = (*blake3::hash(ms_bytes).as_bytes(), *blake3::hash(ps_bytes).as_bytes());
@@ -31,8 +54,10 @@ pub(crate) fn pruned_mesh(ms: &Shader, ms_bytes: &[u8], ps_bytes: &[u8], shaders
     // Linked outside the lock: two threads may link the same pair, and both get the same result.
     let result = cached.unwrap_or_else(|| {
         let started = Instant::now();
-        let result = link_pruned(ms, ms_bytes, ps_bytes).map(|(dxil, savings)| (Arc::<[u8]>::from(dxil), savings));
-        let stored = result.as_ref().map_or(0, |(dxil, _)| dxil.len() as u64);
+        let declared = link_pruned(ms, ms_bytes, ps_bytes).map(|(dxil, savings)| Pruned { mesh: dxil.into(), pixel: None, savings });
+        let fits = declared.as_ref().is_some_and(|p| !emit::mesh_over_metal_limit(&p.mesh));
+        let result = if over && !fits { link_read(ms, ps, ms_bytes, ps_bytes, shaders).or(declared) } else { declared };
+        let stored = result.as_ref().map_or(0, |p| (p.mesh.len() + p.pixel.as_ref().map_or(0, |d| d.len())) as u64);
         let inserted = LINKED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -43,9 +68,63 @@ pub(crate) fn pruned_mesh(ms: &Shader, ms_bytes: &[u8], ps_bytes: &[u8], shaders
         result
     });
     note_link_cache_lookup(hit);
-    let (dxil, savings) = result?;
-    note_pruned(savings, shaders);
-    Some(dxil)
+    let pruned = result?;
+    if pruned.pixel.is_none() {
+        note_pruned(pruned.savings, shaders);
+    }
+    Some(pruned)
+}
+
+/// Pairs linked by what the pixel stage reads ([`link_read`]), and those that did not link.
+static READ_LINKED: AtomicU64 = AtomicU64::new(0);
+static READ_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// For a pair Metal counts over its limit whose pixel stage declares every
+/// mesh output: both stages translated anew for each other, with every
+/// arbitrary element the pixel stage reads no component of left out of the
+/// mesh stage's outputs and of the pixel stage's inputs
+/// (`emit::link_mesh_read`). `None` where that does not translate, changes
+/// what a stage binds, or is still over the limit: the pair is then refused
+/// as before. Said for the first three and then every 50th of each kind.
+fn link_read(
+    ms: &Shader,
+    ps: Option<(&Shader, bool)>,
+    ms_bytes: &[u8],
+    ps_bytes: &[u8],
+    shaders: &dyn std::fmt::Debug,
+) -> Option<Pruned> {
+    let (ps, quad) = ps?;
+    let ms_base = ms.translated().filter(|t| !t.replaced)?;
+    let ps_base = if quad { ps.quad_translated() } else { ps.translated() }.filter(|t| !t.replaced)?;
+    let failed = |why: &str| {
+        let n = READ_FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 3 || n.is_multiple_of(50) {
+            tracing::warn!(n, why, ?shaders, "host mesh pipeline: not linked to what its pixel stage reads");
+        }
+        None
+    };
+    let (mesh, pixel) = match emit::link_mesh_read(&ms.container, &ps.container, ps_bytes, quad) {
+        Ok(linked) => linked,
+        Err(e) => return failed(&e.to_string()),
+    };
+    if !same_bindings(&mesh, &ms_base.host) || !same_bindings(&pixel, &ps_base.host) {
+        return failed("a stage binds other root state than its base translation");
+    }
+    let (before, after) = (emit::mesh_metal_bytes(ms_bytes).unwrap_or(0), emit::mesh_metal_bytes(&mesh.dxil).unwrap_or(0));
+    if emit::mesh_over_metal_limit(&mesh.dxil) {
+        return failed("still over Metal's limit without the outputs the pixel stage does not read");
+    }
+    let n = READ_LINKED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 3 || n.is_multiple_of(50) {
+        tracing::info!(
+            n,
+            before,
+            after,
+            ?shaders,
+            "host mesh pipeline: its stages linked to what the pixel stage reads, under Metal's 32,768 bytes of mesh outputs"
+        );
+    }
+    Some(Pruned { mesh: mesh.dxil.into(), pixel: Some(pixel.dxil.into()), savings: u64::from(before.saturating_sub(after)) })
 }
 
 /// Mesh pipelines the layer refused because Metal counts their outputs over its limit, pruned
@@ -77,7 +156,7 @@ pub(crate) fn over_metal_limit(ms_bytes: &[u8], pruned: bool, shaders: &dyn std:
 /// [`pruned_mesh`]'s cache: a mesh and pixel pair (BLAKE3 of each one's
 /// code) to the linked mesh code and the bytes it saves, or `None` where
 /// the pair is not pruned. Emptied when memory runs low ([`clear_link_cache`]).
-type LinkCache = HashMap<([u8; 32], [u8; 32]), Option<(Arc<[u8]>, u64)>>;
+type LinkCache = HashMap<([u8; 32], [u8; 32]), Option<Pruned>>;
 static LINKED: Mutex<Option<LinkCache>> = Mutex::new(None);
 
 /// Empties [`pruned_mesh`]'s cache; the bytes of linked code it held. Pairs
