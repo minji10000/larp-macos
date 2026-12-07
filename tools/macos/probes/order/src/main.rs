@@ -162,6 +162,71 @@ fn main() {
         // waits for its group (twice) and reads a neighbour's word, as the title's programs
         // and the layer's clamp do. 2: a quarter of the group's threads have left by then;
         // 3: they skip the waits by a branch. D3D12 leaves both undefined.
+        // What the host makes of values that are no number, and of the operations a title's
+        // shaders bound them with (`nan.hlsl`, as DXIL in the folder ORDERTEST_DXIL names): one
+        // thread stores 32 results, which are read back and printed with what D3D12 defines.
+        if std::env::args().nth(1).as_deref() == Some("nan") {
+            let folder = std::env::var_os("ORDERTEST_DXIL").expect("ORDERTEST_DXIL: the folder of nan.dxil");
+            let code = std::fs::read(std::path::Path::new(&folder).join("nan.dxil")).expect("nan.dxil");
+            let params = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .expect("the pipeline of nan.dxil");
+            let results = buffer(&device, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(&device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let (allocator, list) = gpu.list();
+            list.Reset(&allocator, None).unwrap();
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let constants = [0.0f32.to_bits(), 1.0f32.to_bits(), 0x7fc0_0000u32, 0];
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.SetComputeRootUnorderedAccessView(1, results.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&results, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyResource(&back, &results);
+            list.Close().unwrap();
+            gpu.run(&[&list]);
+            gpu.idle();
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            let words = std::slice::from_raw_parts(data.cast::<u32>(), 32);
+            let what = [
+                ("0/0", "NaN"), ("NaN from its bits", "NaN"), ("1/0", "inf"), ("log2(0)", "-inf"),
+                ("max(NaN, 1)", "1"), ("max(1, NaN)", "1"), ("min(NaN, 1)", "1"), ("min(1, NaN)", "1"),
+                ("saturate(NaN)", "0"), ("clamp(NaN, 0, 1)", "0"), ("max(NaN, 0)", "0"),
+                ("NaN > 0 ? 1 : 2", "2"), ("NaN == NaN ? 1 : 2", "2"), ("NaN != NaN ? 1 : 2", "1"), ("isnan(NaN) ? 1 : 2", "1"),
+                ("inf * 0", "NaN"), ("inf - inf", "NaN"), ("sqrt(-1)", "NaN"), ("pow(0, 0)", "1 or NaN"), ("exp2(log2(0))", "0"),
+                ("log2(-1)", "NaN"), ("lerp(NaN, 1, 1)", "NaN"), ("saturate(inf)", "1"), ("saturate(-inf)", "0"), ("abs(NaN)", "NaN"),
+                ("sin(inf)", "NaN"), ("1 / max(0, 0)", "inf"), ("smoothstep(0, 1, NaN)", "0 or NaN"),
+                ("max(0/0, 1)", "1"), ("min(max(0/0, 0), 1)", "0"), ("isinf(inf) ? 1 : 2", "1"), ("(float)(int)NaN", "0"),
+            ];
+            for (n, (name, defined)) in what.iter().enumerate() {
+                println!("{name:>24} = {:<12} {:#010x}   (D3D12: {defined})", f32::from_bits(words[n]), words[n]);
+            }
+            return;
+        }
+
         if std::env::args().nth(1).as_deref() == Some("kill") {
             let arg = |n: usize, or: u32| std::env::args().nth(n).and_then(|v| v.parse().ok()).unwrap_or(or);
             let (seconds, loops, groups, per_list, barriers, others) = (arg(2, 10), arg(3, 1024), arg(4, 1), arg(5, 1), arg(6, 0), arg(7, 0));
