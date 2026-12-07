@@ -19,6 +19,15 @@
 //!                           of a compute program of these hashes, or of
 //!                           every one: what follows on the list starts
 //!                           when the dispatch has ended
+//! rays <family> traced|miss|auto
+//!                           the rays of one of the families of
+//!                           `crate::shader_replace::TRACE_FAMILIES` are
+//!                           traced, all miss, or are as `LARP_RT_MISS`
+//!                           has them, from the next dispatch on (where
+//!                           both forms of the trace programs are made:
+//!                           `rays_switch_live`); applied when the file's
+//!                           `rays` lines change, and what the settings
+//!                           menu switches is switched the same way
 //! ```
 //!
 //! A listing's lines: how often the pipeline was bound in that second,
@@ -59,6 +68,8 @@ struct Said {
     /// The hashes whose dispatches are waited for; `all`: every dispatch.
     order: Vec<String>,
     all: bool,
+    /// Families of rays and what is asked of each (`Some(true)`: all miss).
+    rays: Vec<(String, Option<bool>)>,
 }
 
 fn read(text: &str) -> Said {
@@ -84,6 +95,17 @@ fn read(text: &str) -> Said {
                     said.tag = Some(new.to_owned());
                 }
             }
+            Some("rays") => {
+                let to = |word: &str| match word.to_ascii_lowercase().as_str() {
+                    "traced" => Some(Some(false)),
+                    "miss" => Some(Some(true)),
+                    "auto" => Some(None),
+                    _ => None,
+                };
+                if let (Some(family), Some(to)) = (words.next(), words.next().and_then(to)) {
+                    said.rays.push((family.to_ascii_lowercase(), to));
+                }
+            }
             _ => {}
         }
     }
@@ -106,10 +128,17 @@ pub(crate) fn start() {
     tracing::info!(file = %path.display(), "pipelines: listed and skipped as a file says, read twice a second (LARP_PIPELINES_FILE)");
     let follow = move || {
         let mut last_tag: Option<String> = None;
+        let mut last_rays = Vec::new();
         let mut first = true;
         loop {
             let text = std::fs::read(&path).unwrap_or_default();
-            let Said { skip, tag, order, all } = read(&String::from_utf8_lossy(&text));
+            let Said { skip, tag, order, all, rays } = read(&String::from_utf8_lossy(&text));
+            if rays != last_rays {
+                for (family, to) in &rays {
+                    crate::shader_replace::set_trace_family(family, *to);
+                }
+                last_rays = rays;
+            }
             {
                 let mut now = SKIP.lock().unwrap_or_else(|e| e.into_inner());
                 if *now != skip {
@@ -212,6 +241,16 @@ mod tests {
         assert_eq!(said.tag.as_deref(), Some("2"));
         assert!(said.order.is_empty() && !said.all);
         assert_eq!(read("skip\nlist\nother 1\norder"), Said::default());
+    }
+
+    #[test]
+    fn the_file_switches_families_of_rays() {
+        let said = read("rays probes miss\nrays Sun_Shadows TRACED # the tiles\nrays laser_shadows auto\nrays gathers\nrays others off\n");
+        assert_eq!(
+            said.rays,
+            vec![("probes".to_owned(), Some(true)), ("sun_shadows".to_owned(), Some(false)), ("laser_shadows".to_owned(), None)]
+        );
+        assert!(read("skip 0123456789abcdef").rays.is_empty());
     }
 
     #[test]

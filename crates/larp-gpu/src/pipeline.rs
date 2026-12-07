@@ -135,6 +135,9 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// The code of its miss-only variant, where a program that traces rays
+    /// is made in both forms (`crate::shader_replace::live_miss`).
+    pub(crate) miss: Option<Vec<u8>>,
 }
 
 impl Shader {
@@ -180,6 +183,7 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        t.miss = applied.and_then(|_| crate::shader_replace::live_miss(&self.hash, self.stage));
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -381,6 +385,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        miss: None,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -444,7 +449,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, miss: None }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the

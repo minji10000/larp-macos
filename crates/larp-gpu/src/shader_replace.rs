@@ -207,6 +207,252 @@ const REFLECTION_TRACES: [&str; 6] = [
     "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
 ];
 
+/// The two programs whose own loads page-fault the card under D3DMetal and
+/// the one whose rays hang it (docs/macos.md 7.1): `LARP_RT_MISS=faulting`,
+/// and what misses on a Mac with host ray tracing where nothing else is said.
+const FAULT_TRACES: [&str; 3] = [
+    "0873f80dd84a3c5c", // RaytraceShadows_Mixed
+    "51ada146938b49a2", // RaytraceShadows_Shared
+    "32ed072b9f845048", // LaserLightShadowRaytracing
+];
+
+/// The title's programs that trace rays and have a miss-only variant (build
+/// 1.0.2.1), by what their rays are for: the families the settings menu
+/// switches while the title runs ([`set_trace_family`]). A family's name is
+/// its key in the menu's file (`mac_rays_<name>`).
+pub const TRACE_FAMILIES: [(&str, &[&str]); 10] = [
+    // the reflections' rays (`RaytraceVBuffer_*`)
+    (
+        "reflections",
+        &[
+            "08e50a381bf0a55d",
+            "0fa0a1fcb90a8d21",
+            "381ef16494cc782d",
+            "41d9434155880e8a",
+            "6d7fe7745ab9c6d8",
+            "8e5d070d8d4793ea",
+        ],
+    ),
+    // the screen probes' rays: the indirect light (`ScreenProbes_TraceRays_*`)
+    (
+        "probes",
+        &[
+            "0f9382de73901605",
+            "306e8053bb5c7b83",
+            "3adb6fc86da11a5b",
+            "9ac4b1d124bf5473",
+            "ca91c1392fd098a4",
+            "d5f6125b52723fc9",
+            "f22a76fcb967ee59",
+            "f76abe011ea678b3",
+        ],
+    ),
+    // the gathers of what the rays hit (`*GatherVBuffer*`, `DeferredGather_*`)
+    (
+        "gathers",
+        &[
+            "3592426e3e9142d8",
+            "36f04a4ed0ad1d9b",
+            "3d121c93c7f9a057",
+            "a74a0746279f960d",
+            "aeb93e0888250bd3",
+            "b58eb3ca6ee46427",
+            "be1e7049f0bd75d0",
+            "c44697c4f620d86e",
+        ],
+    ),
+    // the sun's shadows (`RTShadowTrace32*`)
+    (
+        "sun_shadows",
+        &[
+            "1250dc0656b3c091",
+            "221925bf9ed4e06e",
+            "22f3f0f74693bff9",
+            "43ce3255529b200a",
+            "534b3645dd344ab2",
+            "693d1d787d4a22eb",
+            "7ec122fc9eedf367",
+            "813783478ebb80e6",
+            "881646f629ed5b13",
+            "9701445db7a7e2f9",
+            "9ad3577822ed8af2",
+            "a41f0b553a07e79d",
+            "a96bb7e19625fc8d",
+            "b1e1f8b58b12a8bb",
+            "c2d3fdeffa839418",
+            "d50c03da6d935d87",
+            "e9c39e7efe3c508d",
+            "f656e96a62bb116b",
+            "fb515ca95d694c18",
+            "ffd9788ba9fec033",
+        ],
+    ),
+    // the local lights' shadows (`TraceShadowRays_*`)
+    (
+        "local_shadows",
+        &[
+            "002e93a6cc2aa355",
+            "07c93bfb77fecebb",
+            "0e64f14fae060d04",
+            "4e816e1ef600ddcf",
+            "559d9f0184e15fe3",
+            "96ccb14ef981fd85",
+            "dbdbf36298727135",
+        ],
+    ),
+    // the distant shadows (`CS_RTDistantShadow*`)
+    (
+        "distant_shadows",
+        &[
+            "17829ac71aab4e8d",
+            "a1b20bc47e3c9597",
+            "afeea48bbb9913ad",
+            "e8c962358d862e3f",
+        ],
+    ),
+    // `RaytraceShadows_Mixed` and `_Shared`: page faults from loads of their own (docs/macos.md 7.1)
+    (
+        "screen_shadows",
+        &[
+            "0873f80dd84a3c5c",
+            "51ada146938b49a2",
+        ],
+    ),
+    // `LaserLightShadowRaytracing`: the hangs in play (docs/macos.md 7.1)
+    (
+        "laser_shadows",
+        &[
+            "32ed072b9f845048",
+        ],
+    ),
+    // the irradiance cache's shadow rays (`IrradianceCache_ShadowTrace*`)
+    (
+        "cache_shadows",
+        &[
+            "5f13c9550dc4ab39",
+            "f607780aa8e502d0",
+        ],
+    ),
+    // the planar reflections' rays, the particles' collisions and four programs whose names are not recorded
+    (
+        "others",
+        &[
+            "02737aba304c298a",
+            "47c46db387f30d7e",
+            "645f920002a6a43f",
+            "b0f711280e298008",
+            "be59cd593738e557",
+            "caf96a3229145fa6",
+        ],
+    ),
+];
+
+const _: () = {
+    let (mut programs, mut family) = (0, 0);
+    while family < TRACE_FAMILIES.len() {
+        programs += TRACE_FAMILIES[family].1.len();
+        family += 1;
+    }
+    assert!(programs <= 64, "MISS_NOW has a bit for each trace program");
+};
+
+/// Whether a trace program's two forms are both made and the one that runs
+/// is chosen at each dispatch ([`misses_now`]), so that the menu switches a
+/// family without a restart: on a Mac with host ray tracing asked of
+/// D3DMetal (`D3DM_SUPPORT_DXR=1`), where which rays the card survives is
+/// still being found out. `LARP_RT_LIVE=0` turns it off there, `1` on on any
+/// host. Off, a program is the one form `LARP_RT_MISS` names at its start.
+pub fn rays_switch_live() -> bool {
+    static LIVE: OnceLock<bool> = OnceLock::new();
+    *LIVE.get_or_init(|| {
+        let live = match std::env::var("LARP_RT_LIVE").ok().as_deref().map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => larp_core::host::on_macos() && host_rays_asked(),
+        };
+        if live {
+            tracing::info!(
+                "shader replacements: the programs that trace rays are made in both forms, and each family's rays \
+                 are switched between traced and missing while the title runs (the settings menu; LARP_RT_LIVE=0 \
+                 for one form)"
+            );
+        }
+        live
+    })
+}
+
+/// Whether D3DMetal was asked for ray tracing (its own switch, read when
+/// the process starts: the layer's device only shows it later).
+fn host_rays_asked() -> bool {
+    std::env::var("D3DM_SUPPORT_DXR").is_ok_and(|v| v.trim() == "1")
+}
+
+/// A bit for each program of [`TRACE_FAMILIES`], in its order: set, the
+/// program runs as its miss-only variant now. First as `LARP_RT_MISS` has it.
+fn miss_now() -> &'static AtomicU64 {
+    static NOW: OnceLock<AtomicU64> = OnceLock::new();
+    NOW.get_or_init(|| {
+        let programs = TRACE_FAMILIES.iter().flat_map(|f| f.1.iter());
+        AtomicU64::new(programs.enumerate().fold(0, |bits, (i, hash)| bits | u64::from(misses(hash)) << i))
+    })
+}
+
+/// The bits of [`miss_now`] that are family `family`'s programs.
+fn family_bits(family: usize) -> u64 {
+    let before: usize = TRACE_FAMILIES[..family].iter().map(|f| f.1.len()).sum();
+    ((1u64 << TRACE_FAMILIES[family].1.len()) - 1) << before
+}
+
+/// Where program `hash` is in [`miss_now`]; none for a program of no family.
+pub(crate) fn trace_index(hash: &str) -> Option<u8> {
+    TRACE_FAMILIES.iter().flat_map(|f| f.1.iter()).position(|h| *h == hash).map(|i| i as u8)
+}
+
+/// Whether the trace program at `index` ([`trace_index`]) runs as its
+/// miss-only variant now.
+pub(crate) fn misses_now(index: u8) -> bool {
+    miss_now().load(Relaxed) & 1 << index != 0
+}
+
+/// Whether family `name`'s rays miss now: `Some(true)` all of its programs,
+/// `Some(false)` none, `None` some (a list in `LARP_RT_MISS`) or no such
+/// family.
+pub fn trace_family_misses(name: &str) -> Option<bool> {
+    let family = TRACE_FAMILIES.iter().position(|f| f.0 == name)?;
+    let (bits, now) = (family_bits(family), miss_now().load(Relaxed));
+    if now & bits == bits {
+        Some(true)
+    } else if now & bits == 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Family `name`'s rays miss (`Some(true)`), are traced (`Some(false)`), or
+/// are as `LARP_RT_MISS` has them (`None`), from the next dispatch on. Only
+/// with [`rays_switch_live`] does a program have both forms to choose from.
+pub fn set_trace_family(name: &str, miss: Option<bool>) {
+    let Some(family) = TRACE_FAMILIES.iter().position(|f| f.0 == name) else { return };
+    let bits = family_bits(family);
+    let before = bits.trailing_zeros() as usize;
+    let to = match miss {
+        Some(true) => bits,
+        Some(false) => 0,
+        None => TRACE_FAMILIES[family].1.iter().enumerate().fold(0, |b, (i, h)| b | u64::from(misses(h)) << (before + i)),
+    };
+    let was = miss_now().fetch_update(Relaxed, Relaxed, |now| Some(now & !bits | to)).unwrap_or(0);
+    if was & bits != to {
+        tracing::info!(family = name, programs = TRACE_FAMILIES[family].1.len(), "ray tracing: the family's rays {}", if to == bits {
+            "all miss now"
+        } else if to == 0 {
+            "are traced now"
+        } else {
+            "are as LARP_RT_MISS has them now"
+        });
+    }
+}
+
 /// Which replacements are their miss-only variants (`LARP_RT_MISS`).
 #[derive(Debug, PartialEq)]
 enum MissSet {
@@ -222,6 +468,7 @@ fn miss_set_of(value: &str) -> MissSet {
         "" | "0" | "off" => MissSet::None,
         "1" | "on" | "reflections" => MissSet::Reflections,
         "all" => MissSet::All,
+        "faulting" => MissSet::These(FAULT_TRACES.map(str::to_owned).to_vec()),
         list => MissSet::These(
             list.split(',')
                 .map(str::trim)
@@ -235,7 +482,10 @@ fn miss_set_of(value: &str) -> MissSet {
 fn miss_set() -> &'static MissSet {
     static SET: OnceLock<MissSet> = OnceLock::new();
     SET.get_or_init(|| {
-        let set = miss_set_of(&std::env::var("LARP_RT_MISS").unwrap_or_default());
+        let set = match std::env::var("LARP_RT_MISS") {
+            Ok(value) => miss_set_of(&value),
+            Err(_) => miss_set_unasked(larp_core::host::on_macos(), host_rays_asked()),
+        };
         match &set {
             MissSet::None => {}
             MissSet::Reflections => tracing::info!(
@@ -252,7 +502,20 @@ fn miss_set() -> &'static MissSet {
     })
 }
 
-/// Whether program `hash` is its miss-only variant where it has one.
+/// What misses where `LARP_RT_MISS` is not set. On a Mac: the reflections'
+/// traces without host ray tracing (dropped, they leave water seen from
+/// above black, docs/macos.md 4.19), and with it the three programs that
+/// break the card ([`FAULT_TRACES`]). Nothing on any other host.
+fn miss_set_unasked(mac: bool, host_rays: bool) -> MissSet {
+    match (mac, host_rays) {
+        (false, _) => MissSet::None,
+        (true, false) => MissSet::Reflections,
+        (true, true) => MissSet::These(FAULT_TRACES.map(str::to_owned).to_vec()),
+    }
+}
+
+/// Whether program `hash` is its miss-only variant where it has one, by
+/// `LARP_RT_MISS` (with [`rays_switch_live`]: when the title starts).
 fn misses(hash: &str) -> bool {
     match miss_set() {
         MissSet::None => false,
@@ -365,11 +628,28 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
     Some(file)
 }
 
+/// Whether program `hash` is made in both forms, its miss-only variant
+/// beside the one that traces ([`rays_switch_live`], [`live_miss`]).
+fn both_forms(hash: &str) -> bool {
+    rays_switch_live() && trace_index(hash).is_some()
+}
+
+/// The code of program `hash`'s miss-only variant, where it is made beside
+/// the form that traces ([`both_forms`]): the same interface, so a second
+/// host pipeline of the same root signature.
+pub(crate) fn live_miss(hash: &str, stage: &str) -> Option<Vec<u8>> {
+    if !both_forms(hash) {
+        return None;
+    }
+    let miss = entry(hash, stage)?.miss.as_deref()?;
+    Some(pick_heap_variant(miss)?.bytes.clone())
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let base = entry(hash, stage)?;
     let base = match base.miss.as_deref() {
-        Some(miss) if misses(hash) => miss,
+        Some(miss) if misses(hash) && !both_forms(hash) => miss,
         _ => base,
     };
     pick_heap_variant(base)
@@ -1113,7 +1393,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     let base = entry(hash, stage)?;
     // Where its rays all miss, a program that traces is its miss-only variant.
     let base = match base.miss.as_deref() {
-        Some(miss) if misses(hash) => miss,
+        Some(miss) if misses(hash) && !both_forms(hash) => miss,
         _ => base,
     };
     let o3_variant = pick_heap_variant(base);
@@ -1404,6 +1684,46 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
+    /// The families the menu switches: each trace program in one of them, the
+    /// reflections' as `LARP_RT_MISS=1` names them, and each with bits of its own.
+    #[test]
+    fn each_trace_program_is_in_one_family_with_a_bit_of_its_own() {
+        use super::{FAULT_TRACES, REFLECTION_TRACES, TRACE_FAMILIES, family_bits, trace_index};
+        let programs: Vec<&str> = TRACE_FAMILIES.iter().flat_map(|f| f.1.iter().copied()).collect();
+        assert_eq!(programs.len(), 64);
+        for (i, hash) in programs.iter().enumerate() {
+            assert!(hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{hash}");
+            assert_eq!(trace_index(hash), Some(i as u8), "{hash} is named twice");
+        }
+        assert_eq!(trace_index("0123456789abcdef"), None);
+        let mut reflections = TRACE_FAMILIES[0].1.to_vec();
+        reflections.sort_unstable();
+        let mut named = REFLECTION_TRACES.to_vec();
+        named.sort_unstable();
+        assert_eq!((TRACE_FAMILIES[0].0, reflections), ("reflections", named));
+        assert!(FAULT_TRACES.iter().all(|h| trace_index(h).is_some()));
+        let all = (0..TRACE_FAMILIES.len()).fold(0u64, |all, f| {
+            assert_eq!(all & family_bits(f), 0, "family {f} shares a bit");
+            assert_eq!(family_bits(f).count_ones() as usize, TRACE_FAMILIES[f].1.len());
+            all | family_bits(f)
+        });
+        assert_eq!(all, u64::MAX);
+    }
+
+    /// Where `LARP_RT_MISS` is not set: nothing but on a Mac, there the
+    /// reflections' traces without host ray tracing and the three programs
+    /// that break the card with it (`faulting` names the same).
+    #[test]
+    fn what_misses_unasked_is_a_macs_matter() {
+        use super::{FAULT_TRACES, MissSet, miss_set_of, miss_set_unasked};
+        assert_eq!(miss_set_unasked(false, false), MissSet::None);
+        assert_eq!(miss_set_unasked(false, true), MissSet::None);
+        assert_eq!(miss_set_unasked(true, false), MissSet::Reflections);
+        let faulting = MissSet::These(FAULT_TRACES.iter().map(|h| (*h).to_owned()).collect());
+        assert_eq!(miss_set_unasked(true, true), faulting);
+        assert_eq!(miss_set_of(" Faulting "), faulting);
+    }
+
     /// `LARP_RT_MISS`: nothing, the reflections' traces, every replacement
     /// with a variant, or the programs named.
     #[test]

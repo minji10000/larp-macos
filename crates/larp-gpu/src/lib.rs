@@ -76,6 +76,7 @@ mod copystat;
 /// own in.
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
+pub use ambient::from_menu as ambient_from_menu;
 pub mod descriptor;
 pub mod device;
 mod dispatchstat;

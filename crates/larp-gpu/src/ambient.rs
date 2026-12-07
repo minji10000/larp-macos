@@ -81,9 +81,40 @@ pub(crate) fn wanted() -> bool {
 }
 
 /// Whether the stand-in records its passes now: wanted, not turned off in
-/// `LARP_AMBIENT_FILE`, and no host ray tracing made.
+/// `LARP_AMBIENT_FILE` or the settings menu, and no host ray tracing made,
+/// or host ray tracing with the screen probes' rays switched to miss
+/// (`crate::shader_replace::set_trace_family`): the light those rays bring
+/// is then missing as it is without ray tracing.
 pub(crate) fn on() -> bool {
-    wanted() && !live().off && !crate::rt::traces()
+    wanted() && !live().off && MENU.load(Relaxed) != MENU_OFF && (!crate::rt::traces() || probes_miss())
+}
+
+/// Whether the screen probes' rays all miss while host ray tracing runs.
+fn probes_miss() -> bool {
+    crate::shader_replace::rays_switch_live() && crate::shader_replace::trace_family_misses("probes") == Some(true)
+}
+
+/// What the settings menu's row chose ([`from_menu`]); 0 while it chose nothing.
+static MENU: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const MENU_ESTIMATE: u8 = 1;
+const MENU_CONSTANT: u8 = 2;
+const MENU_OFF: u8 = 3;
+
+/// The settings menu's choice for the stand-in, from the next frame on:
+/// `estimate`, `constant`, or `0` for none; anything else leaves it as
+/// `LARP_AMBIENT` has it. It switches a stand-in that is wanted
+/// ([`wanted`]): one `LARP_AMBIENT=0` turned off at the start has no passes
+/// to switch on. `LARP_AMBIENT_FILE` goes first while its file says `mode`.
+pub fn from_menu(choice: &str) {
+    let to = match choice.trim() {
+        "estimate" => MENU_ESTIMATE,
+        "constant" => MENU_CONSTANT,
+        "0" | "off" => MENU_OFF,
+        _ => 0,
+    };
+    if MENU.swap(to, Relaxed) != to {
+        tracing::info!(choice, "ambient light: set from the settings menu");
+    }
 }
 
 /// Whether the stand-in is the estimate from the frame
@@ -91,7 +122,12 @@ pub(crate) fn on() -> bool {
 /// `LARP_AMBIENT` says `constant`, or as the file says (`mode`).
 pub(crate) fn estimates() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    live().estimate.unwrap_or_else(|| *ASKED.get_or_init(|| set::estimate_asked(var("LARP_AMBIENT").as_deref())))
+    let menu = match MENU.load(Relaxed) {
+        MENU_ESTIMATE => Some(true),
+        MENU_CONSTANT => Some(false),
+        _ => None,
+    };
+    live().estimate.or(menu).unwrap_or_else(|| *ASKED.get_or_init(|| set::estimate_asked(var("LARP_AMBIENT").as_deref())))
 }
 
 /// Whether the sky dome's mean has been kept ([`mean`]).
@@ -154,7 +190,9 @@ pub(crate) fn announce(host: &Host) {
     if estimates() {
         tracing::info!("{}", crate::ambient_estimate::start_line());
     }
-    if estimates() || var("LARP_AMBIENT_FILE").is_some() {
+    // (Also where the menu may ask for the estimate later: its passes are
+    // made now, with no list of the title's in flight.)
+    if estimates() || var("LARP_AMBIENT_FILE").is_some() || asked().is_none() {
         crate::ambient_estimate::prepare(host);
     }
     follow_file();
@@ -204,6 +242,11 @@ pub(crate) fn tint() -> [f32; 3] {
 /// fork's run ciel1, 2026-11-25).
 /// shortcut: stands in for what the title's traced reflections would see.
 pub(crate) fn keep() -> f32 {
+    // (With host ray tracing the stand-in runs only for the probes' missing
+    // light, `on`: reflections whose rays are traced then are left alone.)
+    if crate::rt::traces() && crate::shader_replace::trace_family_misses("reflections") != Some(true) {
+        return 0.0;
+    }
     static SET: OnceLock<f32> = OnceLock::new();
     live().keep.unwrap_or_else(|| *SET.get_or_init(|| set::keep(var("LARP_AMBIENT_REFLECT").as_deref())))
 }

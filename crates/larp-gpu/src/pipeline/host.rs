@@ -558,6 +558,12 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    /// A compute program that traces rays, made a second time as its
+    /// miss-only variant (the same root signature), and the program's place
+    /// among the trace programs: which of the two a dispatch runs is asked
+    /// each time ([`HostPipeline::pso_now`]). None but where both forms are
+    /// made (`crate::shader_replace::rays_switch_live`).
+    pub(crate) miss: Option<(ID3D12PipelineState, u8)>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -640,6 +646,16 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    /// The state object a draw or dispatch runs now: the miss-only variant
+    /// of a program that traces rays while its family's rays are switched
+    /// to miss (`crate::shader_replace::misses_now`), else the pipeline's own.
+    pub(crate) fn pso_now(&self) -> &ID3D12PipelineState {
+        match &self.miss {
+            Some((miss, index)) if crate::shader_replace::misses_now(*index) => miss,
+            _ => &self.pso,
+        }
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -885,10 +901,42 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            // A program that traces rays, a second time with every ray a miss.
+            let miss = stages
+                .first()
+                .and_then(|&(s, _, quad)| Some((translation(s, quad)?.miss.as_deref()?, crate::shader_replace::trace_index(&s.hash)?)))
+                .and_then(|(code, index)| {
+                    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        // SAFETY: a borrowed pointer the description never releases.
+                        pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                        ..Default::default()
+                    };
+                    let name = super::blobs::name("compute", &root_blob, &[code], "");
+                    let made = super::blobs::pipeline(
+                        &name,
+                        "compute",
+                        // SAFETY: the description points at live data; the cached blob outlives the call.
+                        |cached| unsafe {
+                            host.device.CreateComputePipelineState(&*with_cached(&desc, cached, |d, c| d.CachedPSO = c))
+                        },
+                    );
+                    match made {
+                        Ok(miss) => {
+                            crate::host::name(&miss, || format!("{shaders:?} rays miss"));
+                            Some((miss, index))
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, ?shaders, "host pipeline: its miss-only variant refused, its rays are traced whatever the menu says");
+                            None
+                        }
+                    }
+                });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
+                miss,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -962,6 +1010,7 @@ impl HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
+                miss: None,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -1090,6 +1139,7 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             pso,
+            miss: None,
             root,
             stages: bound,
             name: format!("{shaders:?}"),
