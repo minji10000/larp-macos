@@ -48,6 +48,31 @@ fn mesh_requires_link(dxil: &[u8]) -> Result<bool, ShaderError> {
     )
 }
 
+/// The bytes Metal counts for the outputs of the translated mesh program `dxil`, by its own
+/// layout ([`super::mesh_size`]): what its pipeline is refused for past 32,768.
+pub fn mesh_metal_bytes(dxil: &[u8]) -> Result<u32, ShaderError> {
+    use super::mesh_size::{record_bytes, total_bytes};
+    let c = Container::parse(dxil)?;
+    let p = c
+        .part(FourCC::PSV0)
+        .ok_or(ShaderError::Malformed("missing mesh PSV"))?
+        .data;
+    let limits = u32_at(p, 16)?;
+    let (vertex, primitive) = (outputs(&c, FourCC::OSG1)?, outputs(&c, FourCC::PSG1)?);
+    Ok(total_bytes(record_bytes(&vertex), record_bytes(&primitive), limits & 0xffff, limits >> 16))
+}
+
+/// Whether the host is Metal and counts the translated mesh program `dxil` over its limit. Such
+/// a pipeline must not reach D3DMetal: it is made, fails when Metal first compiles it for a
+/// draw ("Total mesh size (33792) exceeds the maximum mesh size allowed (32768)"), and the
+/// submission that holds its indirect mesh draws may never complete (VIctory-macOS #172, as
+/// its docs/macos.md has it: "Mesh pipelines over 32 KiB hang the queue"). So on such a host
+/// its outputs are pruned to what the pixel stage declares ([`link_mesh_declared`]) whatever
+/// `LARP_MESH_DECLARED_PRUNE` says, and a pair still over the limit is refused by the layer.
+pub fn mesh_over_metal_limit(dxil: &[u8]) -> bool {
+    super::host_counts_as_metal() && mesh_metal_bytes(dxil).is_ok_and(|bytes| bytes > super::mesh_size::LIMIT)
+}
+
 fn declared_inputs(pixel: &[u8]) -> Result<Vec<SigElement>, ShaderError> {
     let c = Container::parse(pixel)?;
     let part = c

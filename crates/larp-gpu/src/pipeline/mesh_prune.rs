@@ -17,10 +17,12 @@ use super::Shader;
 /// contract as they were; `None` keeps the base translation. Pipelines that
 /// differ only in state share a pair: each pair is linked once per run.
 pub(crate) fn pruned_mesh(ms: &Shader, ms_bytes: &[u8], ps_bytes: &[u8], shaders: &dyn std::fmt::Debug) -> Option<Arc<[u8]>> {
-    if !emit::mesh_declared_prune_enabled() {
+    if ms_bytes.is_empty() || ps_bytes.is_empty() {
         return None;
     }
-    if ms_bytes.is_empty() || ps_bytes.is_empty() {
+    // (a host that is Metal and counts this program over its limit: pruned whatever the
+    // switch says, or its pipeline cannot be made at all)
+    if !emit::mesh_declared_prune_enabled() && !emit::mesh_over_metal_limit(ms_bytes) {
         return None;
     }
     let pair = (*blake3::hash(ms_bytes).as_bytes(), *blake3::hash(ps_bytes).as_bytes());
@@ -44,6 +46,32 @@ pub(crate) fn pruned_mesh(ms: &Shader, ms_bytes: &[u8], ps_bytes: &[u8], shaders
     let (dxil, savings) = result?;
     note_pruned(savings, shaders);
     Some(dxil)
+}
+
+/// Mesh pipelines the layer refused because Metal counts their outputs over its limit, pruned
+/// or not ([`over_metal_limit`]).
+static OVER_LIMIT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the mesh code a pipeline is about to be made with is over Metal's output limit on a
+/// host that is Metal: the layer refuses the pipeline then, and its draws are dropped, as when
+/// the host refuses one (`emit::mesh_over_metal_limit` says why it must not get that far).
+/// Said for the first three and then every 50th.
+pub(crate) fn over_metal_limit(ms_bytes: &[u8], pruned: bool, shaders: &dyn std::fmt::Debug) -> bool {
+    if !emit::mesh_over_metal_limit(ms_bytes) {
+        return false;
+    }
+    let n = OVER_LIMIT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 3 || n % 50 == 0 {
+        tracing::warn!(
+            n,
+            bytes = emit::mesh_metal_bytes(ms_bytes).unwrap_or(0),
+            pruned,
+            ?shaders,
+            "host mesh pipeline: over Metal's 32,768 bytes of mesh outputs{}, not made: its draws are dropped",
+            if pruned { " after pruning to what its pixel stage declares" } else { "" }
+        );
+    }
+    true
 }
 
 /// [`pruned_mesh`]'s cache: a mesh and pixel pair (BLAKE3 of each one's

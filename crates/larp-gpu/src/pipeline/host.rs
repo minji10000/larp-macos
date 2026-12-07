@@ -934,6 +934,9 @@ impl HostPipeline {
                 },
                 None => ms_base,
             };
+            if super::mesh_prune::over_metal_limit(pruned_ms.as_deref().unwrap_or(dxil(0)), pruned_ms.is_some(), &shaders) {
+                return None;
+            }
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[pruned_ms.as_deref().unwrap_or(dxil(0)), dxil(1)], &state);
             // Before the host compiles it: a crash in the driver's compiler

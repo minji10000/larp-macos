@@ -100,7 +100,7 @@ mod alike;
 mod bitcode;
 mod mesh_link;
 pub use mesh_link::{
-    link_mesh_declared, mesh_declared_contract, mesh_declared_prune_enabled, mesh_declared_savings,
+    link_mesh_declared, mesh_declared_contract, mesh_declared_prune_enabled, mesh_declared_savings, mesh_metal_bytes, mesh_over_metal_limit,
 };
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
