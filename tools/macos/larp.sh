@@ -63,20 +63,35 @@ if [ "${1:-}" = run ]; then
     # keeps its GPU memory; a second one on top can run the Mac out of it.
     "$(dirname "$WINE")/wineserver" -k 2>/dev/null || true
     "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
-    # Host ray tracing is off unless asked for (D3DM_SUPPORT_DXR=1). With it
-    # the card faults within minutes: a compute program's ray query reads
-    # memory that is not mapped, or the card cannot stop the program, macOS
-    # restarts the GPU, and after a few restarts it ignores what the title
-    # submits (docs/macos.md, 7.1). Without it an ambient light of the
-    # layer's stands in for the title's traced light (docs/macos.md, 4.17;
-    # LARP_AMBIENT=0 for none: interiors are then nearly black).
-    export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
-    # Without host ray tracing the title's reflection rays are answered as
-    # misses in the layer's own programs (LARP_RT_MISS, docs/macos.md 4.19):
-    # dropped, they left water seen from above black. LARP_RT_MISS=0 drops
-    # them as before.
+    # Host ray tracing is off unless asked for: by D3DM_SUPPORT_DXR=1, or by
+    # the settings menu's row (F10, Mac, "Host ray tracing"), which the menu
+    # keeps in its file and this script reads, as D3DMetal takes its switch
+    # when the process starts. With it the card faults within minutes: a
+    # compute program reads memory that is not mapped, or the card cannot
+    # stop the program, macOS restarts the GPU, and after a few restarts it
+    # ignores what the title submits (docs/macos.md, 7.1). Without it an
+    # ambient light of the layer's stands in for the title's traced light
+    # (docs/macos.md, 4.17; LARP_AMBIENT=0 for none: interiors are then
+    # nearly black).
+    if [ -z "${D3DM_SUPPORT_DXR+set}" ]; then
+        D3DM_SUPPORT_DXR=0
+        # (the menu's file lies beside the title's settings, by title id)
+        for menu in "$LARP_MACOS_HOME"/data/*/menu_style.ini; do
+            [ -f "$menu" ] || continue
+            case "$(sed -n 's/^ *mac_ray_tracing *= *//p' "$menu" | tr -d '\r' | tail -1)" in
+                1) D3DM_SUPPORT_DXR=1 ;;
+            esac
+        done
+        # The layer is told that this was not fixed by whoever started it:
+        # the menu's row is then free to change it for the next start.
+        export LARP_SET_BY_LAUNCHER="D3DM_SUPPORT_DXR"
+    fi
+    export D3DM_SUPPORT_DXR
+    # Which of the title's rays are answered as misses in the layer's own
+    # programs is the layer's to say where LARP_RT_MISS is not set
+    # (docs/macos.md 4.19): the reflections' without host ray tracing, the
+    # three programs that break the card with it.
     if [ "$D3DM_SUPPORT_DXR" = 0 ]; then
-        export LARP_RT_MISS="${LARP_RT_MISS:-1}"
         # The layer stops on a host device that reports no ray tracing
         # (exit code 78) unless it is told to run anyway: here it is, the
         # two stand-ins above take the place of what is dropped.

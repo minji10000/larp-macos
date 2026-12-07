@@ -84,6 +84,18 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
+    // Under Wine on macOS only (`super::extra::start`), and second there: the tab strip shows
+    // what fits, and a Mac's own rows are the ones looked for first.
+    (
+        "look.tab.mac",
+        &[
+            ("look.section.mac_light", &["+mac_ray_tracing", "+mac_ambient"]),
+            (
+                "look.section.mac_rays",
+                &["+mac_rays_reflections", "+mac_rays_probes", "+mac_rays_gathers", "+mac_rays_sun_shadows", "+mac_rays_local_shadows", "+mac_rays_distant_shadows", "+mac_rays_cache_shadows", "+mac_rays_screen_shadows", "+mac_rays_laser_shadows", "+mac_rays_others"],
+            ),
+        ],
+    ),
     (
         "look.tab.controls",
         &[
@@ -766,8 +778,17 @@ fn view(s: &State) -> View {
                     | "haptics_gain"
             ) || o.key.starts_with("panel_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+                || o.key == "mac_ambient"
             {
                 Vec::new()
+            } else if let Some(family) = o.key.strip_prefix("mac_rays_") {
+                // At once; and what the family's rays do now, whatever the row says.
+                let now = match larp_gpu::shader_replace::trace_family_misses(family) {
+                    Some(true) => t("look.mac.rays.miss"),
+                    Some(false) => t("look.mac.rays.traced"),
+                    None => t("look.mac.rays.mixed"),
+                };
+                vec![format!("\t{}", larp_core::i18n::format("menu.status.this_run", &[&now]))]
             } else {
                 vec![t("look.console.next").to_owned()]
             };
@@ -1748,6 +1769,23 @@ mod tests {
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
         assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    /// A Mac's tab comes second, holds start options alone, and has its texts.
+    #[test]
+    fn a_macs_tab_is_second_and_names_start_options() {
+        let (name, sections) = LAYOUT[1];
+        assert_eq!(name, "look.tab.mac");
+        let keys: Vec<&str> = sections.iter().flat_map(|(_, items)| items.iter().copied()).collect();
+        assert!(keys.len() >= 12, "{keys:?}");
+        for key in keys {
+            let key = key.strip_prefix('+').unwrap_or_else(|| panic!("{key} is no start option"));
+            assert!(super::super::extra::STARTS.iter().any(|s| s.key == key), "{key} is no start option");
+            assert!(key.starts_with("mac_"), "{key} would show on every host");
+        }
+        for text in [name, sections[0].0, sections[1].0] {
+            assert!(larp_core::i18n::lookup(text).is_some(), "{text} has no text");
+        }
     }
 
     #[test]

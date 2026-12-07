@@ -34,6 +34,9 @@ pub(super) struct Start {
 
 const OFF_ON: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.off")];
+/// A family of the title's rays on a Mac (`larp_gpu::shader_replace::TRACE_FAMILIES`):
+/// as `LARP_RT_MISS` has it, traced, or every ray a miss.
+const RAYS: &[(&str, &str)] = &[("auto", "menu.choice.auto"), ("traced", "look.mac.rays.traced"), ("miss", "look.mac.rays.miss")];
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
@@ -192,10 +195,55 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: None,
     },
+    // A Mac's own rows (docs/macos.md, "The menu's Mac tab"): shown there alone ([`start`]).
+    // Host ray tracing is D3DMetal's to give, when the process starts: `tools/macos/larp.sh`
+    // reads the row from the menu's file before it starts Wine.
+    Start { key: "mac_ray_tracing", store: Store::Menu, values: OFF_ON, first: Some("D3DM_SUPPORT_DXR") },
+    Start {
+        key: "mac_ambient",
+        store: Store::Menu,
+        values: &[("estimate", "look.mac.ambient.estimate"), ("constant", "look.mac.ambient.constant"), ("0", "menu.choice.off")],
+        first: Some("LARP_AMBIENT"),
+    },
+    Start { key: "mac_rays_reflections", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
+    Start { key: "mac_rays_probes", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
+    Start { key: "mac_rays_gathers", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
+    Start { key: "mac_rays_sun_shadows", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
+    Start { key: "mac_rays_local_shadows", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
+    Start { key: "mac_rays_distant_shadows", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
+    Start { key: "mac_rays_cache_shadows", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
+    Start { key: "mac_rays_screen_shadows", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
+    Start { key: "mac_rays_laser_shadows", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
+    Start { key: "mac_rays_others", store: Store::Menu, values: RAYS, first: Some("LARP_RT_MISS") },
 ];
 
+/// The row of start option `key`, where it is shown: a Mac's rows (`mac_`)
+/// only under Wine on macOS, and its rays' rows only while both forms of
+/// the trace programs are made (`larp_gpu::shader_replace::rays_switch_live`:
+/// with host ray tracing), as there is nothing to switch otherwise.
 pub(super) fn start(key: &str) -> Option<usize> {
+    if !shown(key, larp_core::host::on_macos(), larp_gpu::shader_replace::rays_switch_live) {
+        return None;
+    }
     STARTS.iter().position(|s| s.key == key)
+}
+
+/// Whether start option `key` has a row on this host ([`start`]).
+fn shown(key: &str, mac: bool, rays_live: impl FnOnce() -> bool) -> bool {
+    if !key.starts_with("mac_") {
+        return true;
+    }
+    mac && (!key.starts_with("mac_rays_") || rays_live())
+}
+
+/// What a kept value of a rays' row asks of its family: every ray a miss
+/// (`Some(true)`), traced (`Some(false)`), or as `LARP_RT_MISS` has it.
+pub fn rays_asked(value: &str) -> Option<bool> {
+    match value {
+        "miss" => Some(true),
+        "traced" => Some(false),
+        _ => None,
+    }
 }
 
 /// A value's name as shown.
@@ -348,6 +396,18 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        return;
+    }
+    if let Some(family) = o.key.strip_prefix("mac_rays_") {
+        // At once: each dispatch asks which of a program's two forms runs.
+        larp_gpu::shader_replace::set_trace_family(family, rays_asked(value));
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
+    }
+    if o.key == "mac_ambient" {
+        // At once, where the stand-in was wanted at the start.
+        larp_gpu::ambient_from_menu(value);
+        println!("settings       menu: mac_ambient -> {}", name(o.values[to].1));
         return;
     }
     if o.key == "ds_trigger_strength" {
@@ -602,6 +662,42 @@ mod tests {
             Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
         );
         assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
+    }
+
+    /// A Mac's rows are shown on a Mac alone, and its rays' rows only while
+    /// both forms of the trace programs are made; every other row always.
+    #[test]
+    fn a_macs_rows_are_shown_on_a_mac_and_its_rays_rows_with_both_forms() {
+        assert!(shown("stretch", false, || unreachable!("asked for a row that is not a Mac's")));
+        assert!(!shown("mac_ray_tracing", false, || true));
+        assert!(!shown("mac_rays_probes", false, || true));
+        assert!(shown("mac_ray_tracing", true, || false));
+        assert!(shown("mac_ambient", true, || false));
+        assert!(!shown("mac_rays_probes", true, || false));
+        assert!(shown("mac_rays_probes", true, || true));
+    }
+
+    /// Each family of rays the layer switches has its row, with a name and
+    /// an account of it, and a rays' row names such a family.
+    #[test]
+    fn every_family_of_rays_has_a_row_with_its_texts() {
+        let families: Vec<&str> = larp_gpu::shader_replace::TRACE_FAMILIES.iter().map(|f| f.0).collect();
+        for family in &families {
+            let key = format!("mac_rays_{family}");
+            let row = STARTS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no row {key}"));
+            assert_eq!(row.first, Some("LARP_RT_MISS"));
+            for text in ["label", "about"] {
+                let message = format!("look.start.{key}.{text}");
+                assert!(larp_core::i18n::lookup(&message).is_some(), "{message} has no text");
+            }
+        }
+        for row in STARTS.iter().filter_map(|s| s.key.strip_prefix("mac_rays_")) {
+            assert!(families.contains(&row), "row mac_rays_{row} names no family");
+        }
+        assert_eq!(rays_asked("miss"), Some(true));
+        assert_eq!(rays_asked("traced"), Some(false));
+        assert_eq!(rays_asked("auto"), None);
+        assert_eq!(rays_asked(""), None);
     }
 
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)

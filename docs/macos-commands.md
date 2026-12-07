@@ -29,15 +29,17 @@ The first start after a pull that changed the shader translator translates and c
 
 With host ray tracing the title's own lighting, shadows and reflections are drawn, and the GPU faults after some minutes ([macos.md, 7.1](macos.md#71-host-ray-tracing-faults-the-gpu)). None of these is a way to play yet.
 
+Without a command line: `F10` in the game, tab **Mac**. "Host ray tracing" there is kept for the next start; with it on, the same tab has a row for each family of rays (reflections, light probes, sun shadows, ...) that switches the family between traced and miss at once, with no restart ([macos.md, 4.20](macos.md#420-rays-switched-while-the-title-runs-and-the-menus-mac-tab)). A variable given on the command line goes first, and its row then shows as fixed.
+
 | Command | What it does |
 |---|---|
-| `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=0873f80dd84a3c5c,51ada146938b49a2,32ed072b9f845048 tools/macos/larp.sh run "$TITLE" --execute --console series-x` | **The best so far.** Ray tracing on, with the three programs that break the card most answered as misses (the two screen shadow traces and the laser lights' shadow trace). The title's own light at about 23 fps for three to five minutes, then page faults or a hang. |
-| `D3DM_SUPPORT_DXR=1 tools/macos/larp.sh run ...` | Ray tracing on for every trace program. The picture is right; the card faults within minutes, in some runs within the first one. |
+| `D3DM_SUPPORT_DXR=1 tools/macos/larp.sh run "$TITLE" --execute --console series-x` | **The best so far.** Ray tracing on, with the three programs that break the card most answered as misses (the two screen shadow traces and the laser lights' shadow trace: `LARP_RT_MISS=faulting`, which is what unset means with ray tracing). The title's own light at about 23 fps for three to five minutes, then page faults or a hang. |
+| `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=0 tools/macos/larp.sh run ...` | Ray tracing on for every trace program. The picture is right; the card faults within minutes, in some runs within the first one. |
 | `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=all tools/macos/larp.sh run ...` | Ray tracing on, the structures are built, and every one of the 64 trace programs is answered as a miss. For telling a fault of the structures from a fault of the queries. |
 | `LARP_AMBIENT=0 tools/macos/larp.sh run ...` | The normal start without the ambient stand-in: what the sun does not reach is nearly black. For seeing what the stand-in adds. |
 | `LARP_RT_MISS=0 tools/macos/larp.sh run ...` | The normal start with the reflection traces dropped instead of answered as misses (water seen from above is then black). |
 
-`LARP_RT_MISS` takes `0` (none), `1` (the six reflection traces), `all`, or a list of program hashes separated by commas. A program's hash is the name of its file in `shaders/replace/`; the first line of the file says which of the title's programs it is.
+`LARP_RT_MISS` takes `0` (none), `1` (the six reflection traces), `faulting` (the three above), `all`, or a list of program hashes separated by commas. A program's hash is the name of its file in `shaders/replace/`; the first line of the file says which of the title's programs it is.
 
 After a run with ray tracing that ended in errors, start the next one fresh (section 3): once macOS ignores the title's submissions the picture stands still for good.
 
@@ -96,6 +98,12 @@ A run's picture and its pad can be had from files, with nobody at the Mac. Both 
 # Saves the next presented frame as frame-<n>.png each time the file `now` is made in the folder.
 LARP_CAPTURE='Z:\path\to\folder' tools/macos/larp.sh run "$TITLE" --execute --console series-x
 touch /path/to/folder/now
+
+# With ray tracing on: switches a family of rays at once, as the menu's Mac tab does
+# (reflections, probes, gathers, sun_shadows, local_shadows, distant_shadows, cache_shadows,
+# screen_shadows, laser_shadows, others; traced, miss or auto). The file is read twice a second.
+LARP_PIPELINES_FILE='Z:\path\to\pipelines.txt' D3DM_SUPPORT_DXR=1 tools/macos/larp.sh run "$TITLE" --execute --console series-x
+echo "rays sun_shadows miss" > /path/to/pipelines.txt
 
 # Plays pad steps from lines added to a file: `press A`, `press A 3000` (held three
 # seconds), `down A`, `up A`, `stick l 0 1`, `trigger r 1`.

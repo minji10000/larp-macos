@@ -975,6 +975,37 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             println!("settings       menu: {var}={to}");
         }
     }
+    // A Mac's rows (`larp_hle::settings`, the `mac_` start options). What
+    // the launcher set of its own accord, from the menu's file or as its
+    // default, is the menu's to change, not fixed by the user
+    // (`tools/macos/larp.sh` names those variables).
+    if let Ok(named) = std::env::var("LARP_SET_BY_LAUNCHER") {
+        for var in ["D3DM_SUPPORT_DXR"] {
+            if named.split_whitespace().any(|n| n == var) {
+                larp_hle::settings::set_by_menu(var);
+            }
+        }
+    }
+    // Its rows that change at once are also kept: as kept, from the start.
+    if larp_core::host::on_macos() {
+        if std::env::var_os("LARP_AMBIENT").is_none()
+            && let Some(kept) = value("mac_ambient")
+        {
+            larp_gpu::ambient_from_menu(&kept);
+            println!("settings       menu: mac_ambient={kept}");
+        }
+        if std::env::var_os("LARP_RT_MISS").is_none() && larp_gpu::shader_replace::rays_switch_live() {
+            for (family, _) in larp_gpu::shader_replace::TRACE_FAMILIES {
+                let key = format!("mac_rays_{family}");
+                if let Some(kept) = value(&key)
+                    && let Some(miss) = larp_hle::settings::rays_asked(&kept)
+                {
+                    larp_gpu::shader_replace::set_trace_family(family, Some(miss));
+                    println!("settings       menu: {key}={kept}");
+                }
+            }
+        }
+    }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))
 }
