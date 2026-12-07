@@ -122,13 +122,28 @@ larp_pads() {
     found=""
     [ -z "$LARP_PADS_TOOL" ] || found="$("$LARP_PADS_TOOL" 2>/dev/null || true)"
     [ -z "$found" ] || printf '%s\n' "$found"
+    # With no pad on the Mac there is nothing to look at, and Wine's SDL is
+    # told only once how to take pads: the way of the last run that had a
+    # pad is taken again (`pads-route` in LARP_MACOS_HOME), so that the same
+    # pad plugged in while the title runs is found.
+    route="$LARP_MACOS_HOME/pads-route"
     case "${LARP_PADS:-auto}" in
         hid) export SDL_JOYSTICK_MFI=0 ;;
         mfi) ;;
         *)
-            if [ -z "${SDL_JOYSTICK_MFI:-}" ] && printf '%s\n' "$found" | grep -q '^pad ' &&
-                printf '%s\n' "$found" | grep -q '^gamecontroller 0$'; then
+            if [ -n "${SDL_JOYSTICK_MFI:-}" ]; then
+                :
+            elif printf '%s\n' "$found" | grep -q '^pad '; then
+                if printf '%s\n' "$found" | grep -q '^gamecontroller 0$'; then
+                    export SDL_JOYSTICK_MFI=0
+                    echo hid > "$route" 2>/dev/null || true
+                else
+                    echo mfi > "$route" 2>/dev/null || true
+                fi
+            elif [ "$(cat "$route" 2>/dev/null)" = hid ]; then
+                # (`pads.m` says nothing at all when the Mac has no HID pad.)
                 export SDL_JOYSTICK_MFI=0
+                echo "pads: none on the Mac now; as at the last run with one:"
             fi ;;
     esac
     if [ "${SDL_JOYSTICK_MFI:-}" = 0 ]; then

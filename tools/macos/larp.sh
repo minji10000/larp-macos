@@ -109,5 +109,16 @@ if [ "${1:-}" = run ]; then
     if [ "${LARP_CAFFEINATE:-1}" != 0 ] && [ -x /usr/bin/caffeinate ]; then
         /usr/bin/caffeinate -dim -w $$ &
     fi
+    # A pad that speaks only the Xbox protocol is in that mode again each
+    # time it is plugged in: for as long as this process (Wine, from here)
+    # lives, the protocol is begun with every such pad that comes onto the
+    # bus, and Wine's SDL then finds it as it finds one plugged in before
+    # the start (`pad-wake.c`; LARP_PAD_WAKE=0 leaves pads alone).
+    # (Without the libraries above: they are for the title's process, and
+    # one of another architecture ends a program of the Mac's before it
+    # starts.)
+    if [ -n "$LARP_PAD_WAKE_TOOL" ] && [ "${LARP_PAD_WAKE:-1}" != 0 ]; then
+        DYLD_INSERT_LIBRARIES= "$LARP_PAD_WAKE_TOOL" --watch $$ >&2 &
+    fi
 fi
 exec "$WINE" "$larp" "$@"
