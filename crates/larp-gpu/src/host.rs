@@ -2538,6 +2538,7 @@ pub(crate) fn host() -> Option<&'static Host> {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
             crate::ambient::announce(&host);
+            crate::pipeline::live_start();
             Some(host)
         }
         Err(e) => {
