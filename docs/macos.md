@@ -174,11 +174,21 @@ The title's programs are found by the names in their shader containers, and the 
 
 What differs from VIctory-macOS's: it is on by default on a Mac host and never records anything while host ray tracing is made; and the sky dome's mean is kept by a one-thread pass at the present, where the layer knows the dome's layout and brackets it (`barriers::bracket`), in three floats the light's pass reads, in place of 64 reads of the dome in each of its 921,600 threads.
 
-Measured in the first playable scene at 1920x1080, same view (the window) in two runs: 27.1 to 27.6 fps without it, 27.8 to 28.2 fps with it, so its cost is inside the noise; no GPU error in either. It is a flat light: no colour from what it bounces off, no light from lamps, no shadow but the creases'. VIctory-macOS has a second stand-in that estimates the light from the frame before (`ambient_estimate.rs`); that is not ported.
+Measured in the first playable scene at 1920x1080, same view (the window) in two runs: 27.1 to 27.6 fps without it, 27.8 to 28.2 fps with it, so its cost is inside the noise; no GPU error in either. It is a flat light: no colour from what it bounces off, no light from lamps, no shadow but the creases'. The estimate below took its place as the default.
 
-`LARP_AMBIENT_FILE=<file>` names a file the layer reads twice a second, to switch the stand-in and tune it by eye in a running game: `off` or `on`, `sky off` or `sky <gain> <least> <power>`, `level <l>`, `tint <r> <g> <b>`, `shade <s> <r> <n> <t>`, `reflect <part>`, one a line; what it does not name stays as the variables have it.
+`LARP_AMBIENT_FILE=<file>` names a file the layer reads twice a second, to switch the stand-in and tune it by eye in a running game: `off` or `on`, `mode constant` or `mode estimate`, `sky off` or `sky <gain> <least> <power>`, `level <l>`, `tint <r> <g> <b>`, `shade <s> <r> <n> <t>`, `reflect <part>`, `mix <mean part> <turn> <least> <most>`, `floor <share>`, one a line; what it does not name stays as the variables have it.
 
 Switches: `LARP_AMBIENT=0` leaves the title's own output (`1` turns the stand-in on on any host without host ray tracing); `LARP_AMBIENT_SKY=off` or `gain,least,power`; `LARP_AMBIENT_LEVEL`, `LARP_AMBIENT_TINT=r,g,b` for the constant light; `LARP_AMBIENT_SHADE=strength,radius,near,tangent`; `LARP_AMBIENT_REFLECT=<part>` (0 leaves reflections alone).
+
+#### The estimate from the frame
+
+One light for the whole picture is flat: in a room by day every wall, the ceiling and a figure's back were lit alike, from nowhere. So the stand-in is now VIctory-macOS's second one by default (`crates/larp-gpu/src/ambient_estimate.rs`, from its `ambient_estimate.rs`, which came from avatarmanz's fork), and the constant light above is what it falls back on and what its floor is a share of (`LARP_AMBIENT=constant` for it alone).
+
+The title keeps the light its visible surfaces send out, for its own screen traces (`CS_CacheScreenSpaceRadiance`, 640x360 at a 1920x1080 picture). Right after that program the layer averages the image in 64x36 cells and moves a slow mean of them toward this frame's. Right after the resolve, in the next frame, it places the cells in space by the depth image, sums at 160x90 points of the picture the cells' light as a mean and a direction per colour, and gives every texel of the light image what lies between the four points around it, turned by the surface's normal, a fifth of it the slow mean, darker in creases, and no less than a floor. Reflections are held to half of the light around the point seen. A window then lights a room from its side, and what the light bounces off colours it.
+
+What it assumes: what is not on screen sends out what is. There is no occlusion but the creases'.
+
+Settings chosen by eye on 2026-12-07 in the house of the title's second chapter, by day, from a fixed view switched between settings in the running game (`LARP_AMBIENT_FILE`: `mode`, `mix`, `floor`): the floor at 0.1 of the constant light (VIctory-macOS: 0.3, which left the room as flat as the constant light), and a texel's light turned 1.5 times by its normal within 0.15 to 3 times the light around (there 1.2, 0.2 to 2.5). Not looked at by night, nor in a room with no window or lamp on screen, where the floor is most of the light. In that room the frame rate stayed at the title's cap of 30 with either stand-in; a wait of the layer's stands behind each of its passes (4.18).
 
 ### 4.18 The luminance histogram's clear is waited for
 

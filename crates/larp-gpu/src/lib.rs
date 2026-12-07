@@ -21,6 +21,8 @@ pub mod framewaits;
 mod aftermath;
 mod allocators;
 mod ambient;
+mod ambient_estimate;
+mod ambient_estimate_set;
 mod ambient_set;
 mod askwhy;
 mod texheap;

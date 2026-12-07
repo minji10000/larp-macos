@@ -4283,7 +4283,12 @@ impl State {
             return;
         }
         let role = crate::pipeline::ambient_role(self.pipeline as This);
-        if role & (crate::ambient::RESOLVES | crate::ambient::ENDS_REFLECTIONS) == 0 || !crate::ambient::on() {
+        if role & (crate::ambient::RESOLVES | crate::ambient::ENDS_REFLECTIONS | crate::ambient::KEEPS) == 0 || !crate::ambient::on() {
+            return;
+        }
+        // The estimate from the frame, or the constant light.
+        let estimate = crate::ambient::estimates();
+        if role & crate::ambient::KEEPS != 0 && !estimate {
             return;
         }
         let Some(stage) = crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.stages.first()) else {
@@ -4309,9 +4314,25 @@ impl State {
             };
             (texture != 0).then_some(texture as This)
         };
-        let recorded = if role & crate::ambient::RESOLVES != 0 {
+        let recorded = if role & crate::ambient::KEEPS != 0 {
+            // The light the picture sends out, kept for the estimate.
+            match image(ResourceType::Uav, crate::ambient::RADIANCE) {
+                Some(radiance) => crate::ambient_estimate::keep(list, radiance),
+                None => {
+                    once!("no ambient estimate: the light the picture sends out is not at its place in the table");
+                    false
+                }
+            }
+        } else if role & crate::ambient::RESOLVES != 0 {
             match image(ResourceType::Uav, crate::ambient::LIGHT) {
-                Some(light) => crate::ambient::raise(list, light, image(ResourceType::Srv, crate::ambient::DEPTH)),
+                Some(light) => {
+                    let depth = image(ResourceType::Srv, crate::ambient::DEPTH);
+                    if estimate {
+                        crate::ambient_estimate::raise(list, light, depth)
+                    } else {
+                        crate::ambient::raise(list, light, depth)
+                    }
+                }
                 None => {
                     once!("no ambient light: the resolve's light image is not at its place in the table");
                     false
@@ -4320,6 +4341,7 @@ impl State {
         } else {
             // The reflections, held to the light around.
             match image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
+                Some(reflections) if estimate => crate::ambient_estimate::hold(list, reflections),
                 Some(reflections) => crate::ambient::hold(list, reflections),
                 None => false,
             }

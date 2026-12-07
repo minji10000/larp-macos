@@ -61,6 +61,7 @@ use crate::object::This;
 use crate::resource::HostTexture;
 
 pub(crate) use set::{DEPTH, DRAWS_SKY, ENDS_REFLECTIONS, LIGHT, REFLECTIONS, RESOLVES};
+pub(crate) use crate::ambient_estimate::{KEEPS, RADIANCE};
 
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok()
@@ -85,19 +86,35 @@ pub(crate) fn on() -> bool {
     wanted() && !live().off && !crate::rt::traces()
 }
 
+/// Whether the stand-in is the estimate from the frame
+/// (`crate::ambient_estimate`) and not the constant light: unless
+/// `LARP_AMBIENT` says `constant`, or as the file says (`mode`).
+pub(crate) fn estimates() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    live().estimate.unwrap_or_else(|| *ASKED.get_or_init(|| set::estimate_asked(var("LARP_AMBIENT").as_deref())))
+}
+
+/// Whether the sky dome's mean has been kept ([`mean`]).
+pub(crate) fn mean_kept() -> bool {
+    MEAN_KEPT.load(Relaxed)
+}
+
 /// What `LARP_AMBIENT_FILE=<file>` last set (`set::live`): the file is read
 /// twice a second, to switch the stand-in and tune it by eye in a running
 /// game. Nothing where the variable is unset.
 static LIVE: Mutex<set::Live> = Mutex::new(set::Live {
     off: false,
+    estimate: None,
     level: None,
     tint: None,
     follow: None,
     shade: None,
     keep: None,
+    mix: None,
+    floor: None,
 });
 
-fn live() -> set::Live {
+pub(crate) fn live() -> set::Live {
     *LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -134,6 +151,12 @@ pub(crate) fn announce(host: &Host) {
     }
     tracing::info!("{}", set::start_line(asked(), level(), shade(), keep(), follow()));
     let _ = passes(host);
+    if estimates() {
+        tracing::info!("{}", crate::ambient_estimate::start_line());
+    }
+    if estimates() || var("LARP_AMBIENT_FILE").is_some() {
+        crate::ambient_estimate::prepare(host);
+    }
     follow_file();
 }
 
@@ -160,13 +183,13 @@ pub(crate) fn role_of(stage: &str, hash: &str, container: &[u8]) -> u8 {
 }
 
 /// The level; 0 is no indirect diffuse light at all.
-fn level() -> f32 {
+pub(crate) fn level() -> f32 {
     static LEVEL: OnceLock<f32> = OnceLock::new();
     live().level.unwrap_or_else(|| *LEVEL.get_or_init(|| set::level(var("LARP_AMBIENT_LEVEL").as_deref())))
 }
 
 /// The light's colour: warm white, or what `LARP_AMBIENT_TINT=r,g,b` gives.
-fn tint() -> [f32; 3] {
+pub(crate) fn tint() -> [f32; 3] {
     static SET: OnceLock<[f32; 3]> = OnceLock::new();
     live().tint.unwrap_or_else(|| *SET.get_or_init(|| set::tint(var("LARP_AMBIENT_TINT").as_deref())))
 }
@@ -180,7 +203,7 @@ fn tint() -> [f32; 3] {
 /// a white glaze five to ten times brighter than anything in the room (the
 /// fork's run ciel1, 2026-11-25).
 /// shortcut: stands in for what the title's traced reflections would see.
-fn keep() -> f32 {
+pub(crate) fn keep() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     live().keep.unwrap_or_else(|| *SET.get_or_init(|| set::keep(var("LARP_AMBIENT_REFLECT").as_deref())))
 }
@@ -192,7 +215,7 @@ fn keep() -> f32 {
 /// only from 0.07 to 1.4.
 /// shortcut: the sky's mean stands in for the light the title's traced
 /// probes would gather; indoors it is the sky's too.
-fn follow() -> Option<[f32; 3]> {
+pub(crate) fn follow() -> Option<[f32; 3]> {
     static SET: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     live().follow.unwrap_or_else(|| *SET.get_or_init(|| set::follow(var("LARP_AMBIENT_SKY").as_deref())))
 }
@@ -200,7 +223,7 @@ fn follow() -> Option<[f32; 3]> {
 /// How much less of the light reaches creases and corners, worked out from
 /// the depth image alone (`LARP_AMBIENT_SHADE=s,r,n,t`).
 /// shortcut: stands in for the occlusion the title's traced probes carry.
-fn shade() -> [f32; 4] {
+pub(crate) fn shade() -> [f32; 4] {
     static SET: OnceLock<[f32; 4]> = OnceLock::new();
     live().shade.unwrap_or_else(|| *SET.get_or_init(|| set::shade(var("LARP_AMBIENT_SHADE").as_deref())))
 }
@@ -250,7 +273,7 @@ pub(crate) fn sky_drawn(image: usize) {
 /// in flight.
 const SLOTS: u32 = 1024;
 
-struct Passes {
+pub(crate) struct Passes {
     root: ID3D12RootSignature,
     /// The light's pass (`set::source`), and the pass that keeps the sky's
     /// mean (`set::mean_source`).
@@ -260,8 +283,8 @@ struct Passes {
     /// light's passes of the lists submitted after it. A buffer has no
     /// layout, and each use is in a list of its own submission or behind a
     /// wait of the layer's.
-    kept: ID3D12Resource,
-    views: ID3D12DescriptorHeap,
+    pub(crate) kept: ID3D12Resource,
+    pub(crate) views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
     step: u32,
@@ -371,7 +394,7 @@ const KEPT_BYTES: u64 = 256;
 
 /// The passes, made on first use; `None` if the host does not take them
 /// (said once, with the compiler's messages).
-fn passes(host: &Host) -> Option<&'static Passes> {
+pub(crate) fn passes(host: &Host) -> Option<&'static Passes> {
     static PASSES: OnceLock<Option<Passes>> = OnceLock::new();
     PASSES
         .get_or_init(|| {
@@ -399,12 +422,12 @@ pub(crate) fn report(frames: f64) {
 }
 
 /// The views of a group of three slots of the passes' heap, and its table.
-struct Group {
-    cpu: [D3D12_CPU_DESCRIPTOR_HANDLE; 3],
-    table: D3D12_GPU_DESCRIPTOR_HANDLE,
+pub(crate) struct Group {
+    pub(crate) cpu: [D3D12_CPU_DESCRIPTOR_HANDLE; 3],
+    pub(crate) table: D3D12_GPU_DESCRIPTOR_HANDLE,
 }
 
-fn group(p: &Passes) -> Group {
+pub(crate) fn group(p: &Passes) -> Group {
     let slot = p.next.fetch_add(1, Relaxed) % SLOTS * 3;
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: p.cpu + ((slot + at) * p.step) as usize };
     Group { cpu: [cpu(0), cpu(1), cpu(2)], table: D3D12_GPU_DESCRIPTOR_HANDLE { ptr: p.gpu + u64::from(slot * p.step) } }
@@ -540,7 +563,7 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
 
 /// The format a shader reads depth texture `depth` in, if it is one of the
 /// light image's size (`size`): else the shading is left out.
-fn depth_read(depth: &ID3D12Resource, size: (u64, u32)) -> Option<DXGI_FORMAT> {
+pub(crate) fn depth_read(depth: &ID3D12Resource, size: (u64, u32)) -> Option<DXGI_FORMAT> {
     // SAFETY: a live resource.
     let d = unsafe { depth.GetDesc() };
     if (d.Width, d.Height) != size || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {

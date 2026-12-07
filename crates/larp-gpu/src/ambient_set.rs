@@ -18,6 +18,13 @@ pub(crate) fn asked(value: Option<&str>) -> Option<bool> {
 /// 0.6 looked balanced in the fork's run a2.
 pub(crate) const LEVEL: f32 = 0.6;
 
+/// Whether the stand-in `LARP_AMBIENT`'s value turns on is the estimate
+/// from the frame (`crate::ambient_estimate`): any value but `constant`,
+/// which is the one light for the whole picture.
+pub(crate) fn estimate_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("constant"))
+}
+
 /// `LARP_AMBIENT_LEVEL=<level>`: the light's level while it does not follow
 /// the sky ([`LEVEL`] by default; 0 is no indirect diffuse light at all).
 pub(crate) fn level(value: Option<&str>) -> f32 {
@@ -118,6 +125,9 @@ pub(crate) fn role_of(stage: &str, container: &[u8]) -> u8 {
             if holds(container, REFLECTED) {
                 role |= ENDS_REFLECTIONS;
             }
+            if holds(container, crate::ambient_estimate_set::RADIANCE_PROGRAM) {
+                role |= crate::ambient_estimate_set::KEEPS;
+            }
         }
         "pixel" if holds(container, SKY) => role |= DRAWS_SKY,
         _ => {}
@@ -131,6 +141,7 @@ pub(crate) fn role_name(role: u8) -> &'static str {
         RESOLVES => "resolves the indirect diffuse light",
         ENDS_REFLECTIONS => "writes the reflections last",
         DRAWS_SKY => "draws the sky dome",
+        crate::ambient_estimate_set::KEEPS => "keeps the light the picture sends out",
         _ => "several",
     }
 }
@@ -345,10 +356,17 @@ pub(crate) fn constants(p: &Pass) -> [u32; CONSTANTS] {
 /// tint <r> <g> <b>
 /// shade <strength> <radius> <near> <tangent>
 /// reflect <part>             0 leaves the reflections alone
+/// mode constant | estimate   which stand-in (`crate::ambient_estimate`)
+/// mix <mean part> <turn> <least> <most>   the estimate's (`LARP_AMBIENT_MIX`)
+/// floor <share>              the estimate's (`LARP_AMBIENT_FLOOR`)
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Live {
     pub(crate) off: bool,
+    /// `mode`: the estimate (`Some(true)`) or the constant light.
+    pub(crate) estimate: Option<bool>,
+    pub(crate) mix: Option<[f32; 4]>,
+    pub(crate) floor: Option<f32>,
     pub(crate) level: Option<f32>,
     pub(crate) tint: Option<[f32; 3]>,
     /// `Some(None)`: `sky off`.
@@ -365,6 +383,14 @@ pub(crate) fn live(text: &str) -> Live {
         let Some(key) = words.next() else { continue };
         let rest: Vec<&str> = words.collect();
         let numbers: Vec<f32> = rest.iter().filter_map(|w| w.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+        if key.eq_ignore_ascii_case("mode") {
+            match rest.first().map(|w| w.to_ascii_lowercase()).as_deref() {
+                Some("estimate") => live.estimate = Some(true),
+                Some("constant") => live.estimate = Some(false),
+                _ => {}
+            }
+            continue;
+        }
         if numbers.len() != rest.len() && !(key.eq_ignore_ascii_case("sky") && rest.len() == 1) {
             continue;
         }
@@ -377,6 +403,10 @@ pub(crate) fn live(text: &str) -> Live {
             ("tint", &[r, g, b]) => live.tint = Some([r, g, b]),
             ("shade", &[s, r, n, t]) => live.shade = Some([s, r, n, t]),
             ("reflect", &[part]) if part >= 0.0 => live.keep = Some(part),
+            ("mix", &[mean, turn, least, most]) if mean >= 0.0 && turn >= 0.0 && least >= 0.0 => {
+                live.mix = Some([mean.min(1.0), turn, least, most.max(least)]);
+            }
+            ("floor", &[share]) if share >= 0.0 => live.floor = Some(share),
             _ => {}
         }
     }
@@ -405,6 +435,16 @@ pub(crate) fn start_line(asked: Option<bool>, level: f32, shade: [f32; 4], keep:
     )
 }
 
+/// What the start line adds where the stand-in is the estimate.
+pub(crate) fn estimate_line(floor: f32, mix: [f32; 4]) -> String {
+    let [mean, turn, least, most] = mix;
+    format!(
+        "ambient light: it is estimated from the frame (the light the picture's surfaces send out, spread with its \
+         direction; the slow mean's part {mean}, turn {turn}, between {least} and {most} times the light around), no \
+         less than {floor} of the light above; LARP_AMBIENT=constant for that light alone"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,6 +462,15 @@ mod tests {
         for on in ["1", "on", "yes", "0.6", "2"] {
             assert_eq!(asked(Some(on)), Some(true), "{on:?}");
         }
+    }
+
+    #[test]
+    fn the_estimate_is_the_stand_in_unless_the_constant_is_named() {
+        for estimate in [None, Some("1"), Some("estimate"), Some("on")] {
+            assert!(estimate_asked(estimate), "{estimate:?}");
+        }
+        assert!(!estimate_asked(Some(" Constant ")));
+        assert_eq!(asked(Some("constant")), Some(true));
     }
 
     #[test]
@@ -540,14 +589,21 @@ mod tests {
         assert_eq!(
             set,
             Live {
-                off: false,
                 level: Some(0.3),
                 tint: Some([1.0, 0.9, 0.8]),
                 follow: Some(Some([0.2, 0.01, 0.5])),
                 shade: Some([0.0, 0.6, 0.1, 0.45]),
                 keep: Some(0.0),
+                ..Live::default()
             }
         );
+        let estimate = live("mode Estimate\nmix 0.3 1 0.2 0.1\nfloor 0.5\n");
+        assert_eq!(
+            estimate,
+            Live { estimate: Some(true), mix: Some([0.3, 1.0, 0.2, 0.2]), floor: Some(0.5), ..Live::default() }
+        );
+        assert_eq!(live("mode constant").estimate, Some(false));
+        assert_eq!(live("mode other"), Live::default());
         assert_eq!(live("SKY Off"), Live { follow: Some(None), ..Live::default() });
         for unread in ["level", "level x", "level -1", "level 1 2", "sky 1 2", "sky on", "tint 1 2", "reflect inf", "bright 3"] {
             assert_eq!(live(unread), Live::default(), "{unread}");
