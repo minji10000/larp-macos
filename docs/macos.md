@@ -222,7 +222,8 @@ In the boat scene the water is then drawn to the camera, with the sky in it and 
 | `LARP_UNKNOWN_BUILD` | unset | `1` runs a title the layer has no tables for; only for the stand-in title of `smoke.sh` |
 | `LARP_RESOLUTION` | `1920x1080` in `larp.sh` | the title's output size; `title` for its own |
 | `LARP_METAL_COMPILE` | `max` in `larp.sh` | `off` leaves Metal's compile concurrency alone, `observe` only reports it (4.8) |
-| `D3DM_SUPPORT_DXR` | `0` in `larp.sh` | Apple's switch for host ray tracing: `1` turns it on (the title's lighting as it should be, and the faults of 7.1) |
+| `D3DM_SUPPORT_DXR` | `0` in `larp.sh` | Apple's switch for host ray tracing: `1` turns it on (the title's lighting as it should be, and the faults of 7.1; with `LARP_RT_MISS=0873f80dd84a3c5c,51ada146938b49a2,32ed072b9f845048` fewer of them) |
+| `LARP_NAME_THREADS` | unset | `1` names a thread after the compute pipeline it asks the host for, which `tools/macos/metal-trail.m` reads (7.1) |
 | `LARP_ALLOW_NO_RT` | `1` in `larp.sh` and `test-wine.sh` without host ray tracing | the layer stops on a host device that reports no ray tracing (exit code 78, since upstream's #1830); `1` has it run anyway, which is the Mac's route: the ambient light (4.17) and the reflections' misses (4.19) stand in for what is dropped |
 | `LARP_LISTS_TOGETHER` | unset | `1` sends a submission's lists in one call (4.11) |
 | `LARP_RT_SHARED` | unset | `1` builds ray-tracing structures in the title's blocks (4.12) |
@@ -315,7 +316,40 @@ What was found on the way, and fixed: the lists of one call are not run in order
 
 The AMD fork's other fixes for a lost device are for that driver's compiler (a heap index read once for the wave before its handle is made; some programs' heap indices marked non-uniform; pixel programs' discards made one exit) or are upstream's since (the view heap's size and the replacement shaders built for both; unfilled indirect records run empty). Its fences around the title's own BVH builder's atomics (`LARP_BVH_FENCES`) were not tried here.
 
-Not looked at yet: what the faulting commits hold since v1.2.0 (`tools/macos/metal-trail.m`), the 9,000 buffers of 4.12 against one heap of D3DMetal's choosing, and the scale itself (7,000 structures and thousands of instances against the probe's two).
+#### Which programs: a split by the miss-only variants (2026-12-07, upstream bcbd0f1)
+
+Every replacement that traces has a miss-only variant (4.19), and `LARP_RT_MISS` takes a list of hashes. So with host ray tracing on, any set of the 64 can be the only ones whose queries are real while the rest miss. All runs below are in the house and on its deck, the errors of play counted apart from those of the world's first half minute (7.2), which come with and without ray tracing:
+
+| real queries | the card's errors in play |
+|---|---|
+| none: the structures built, every query a miss | none in 180 s |
+| the reflections' six (`RaytraceVBuffer_*`) | none in 150 s |
+| the screen probes' eight | none in 150 s |
+| the gathers' eight | none in 150 s |
+| the seven others (collisions, `PPR_Raytrace`, ...) | none in 150 s |
+| the shadows' 36 | two page faults and two hangs in 95 s, then ignored |
+| of those, the local lights' seven (`TraceShadowRays_*`) | none in 150 s |
+| the sun's twenty (`RTShadowTrace32*`) | one page fault, 172 s in |
+| the distant shadows' four | none in 150 s |
+| the irradiance cache's two (`IrradianceCache_ShadowTrace*`) | none in 180 s |
+| `RaytraceShadows_Mixed` and `_Shared` (`0873f80dd84a3c5c`, `51ada146938b49a2`) | page faults in both runs, the first 31 and 74 s in |
+| those two, the cache's two and `LaserLightShadowRaytracing` (`32ed072b9f845048`) | a hang 47 s in, then no frame |
+| all but `RaytraceShadows_*` | three hangs, 157 to 298 s in (a second run stood still 41 s in with no error of the card's) |
+| all but `RaytraceShadows_*` and `LaserLightShadowRaytracing` | no hang; three page faults 219 s in, then ignored (23.5 fps over the run) |
+
+So the hangs of play come with `LaserLightShadowRaytracing`, one group of 32 closest-hit rays a frame: it had real queries in every run that hung in play (four) and in none that did not (seventeen, the last of them with the queries of every program but it and `RaytraceShadows_*` real). The page faults of play come with `RaytraceShadows_*`, the title's shadow rays for the screen, within a minute or two, and more rarely with something else: both runs that faulted in play without it had the sun's shadow rays real. Building the structures faults nothing.
+
+With those three programs' rays missing, a run has the title's own light at 23.5 fps (the deck in a low sun with the palms' shadows on its boards and the room in the glass door) for some minutes, which is not yet a way to play: `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=0873f80dd84a3c5c,51ada146938b49a2,32ed072b9f845048`.
+
+**The page faults are not the rays'.** `RaytraceShadows_Mixed` alone, changed step by step (`shaders/replace/0873f80dd84a3c5c.compute.hlsl`, the changes not kept): with its first query's instance mask 0, a page fault 143 s in; with all three masks 0, so that no ray enters an instance, 194 s in; with no query at all and the code behind each query fed from the ray's values, so that what computes them stays (a hit where they hold no number), four page faults 101 s in and, in a second run, one 300 s in; the program as it is with every submission waited for (`LARP_GPU_TIMING=1`), 400 s in. Its miss-only variant never faulted: there nothing is stored on a miss, and the compiler drops every load with the stores. So it is one of the program's own loads, which run only when its rays are real: of its ray list (a typed buffer at an index made of the group's number), of two textures at the pixel a list entry names, of constants through the heap view. Which one is not found: a run tells in two to seven minutes, and not every time.
+
+What D3DMetal does with such loads one at a time (`tools/macos/probes/order`): a root view read up to 4 GiB past its buffer's end, a typed view (`Buffer<float4>`, `RWBuffer<float4>`) read and stored up to element 2^27 of 256, a texture loaded at (2^31 - 1, 2^31 - 1), at (-1, -1) and at levels it does not have: every program ran to its end, no error. So an index out of range alone is not it; what is left is a view that is not what the program takes it for when it runs.
+
+**The hang's program does nothing unusual either**, by the same probe (`rays`, now with the ray flags the title's programs use, geometry whose every triangle is a candidate, and a candidate loop with no end of its own, as the title's are): with `FORCE_OPAQUE`, with and without `ACCEPT_FIRST_HIT_AND_END_SEARCH` and the cull flags, no query has a candidate; with no flag the loop makes as many passes as the ray crosses triangles (1,024) and stops; a commit and `Abort` end it. Rays that hold no number, are infinite, zero, or the wrong way round, corners that are, transforms that are, a bottom level updated in place by every list over corners that are (with the top level built again behind it, and not), and a view slot with an empty top level, a null one, a plain buffer, garbage or a top level released since: never a pass more, never an unanswered ray. Asking the shadow rays for the closest hit instead of the first (four programs, the flag taken out) left one hang in 180 s.
+
+**How the program of a failed commit is found.** `tools/macos/metal-trail.m` (loaded with `LARP_INSERT_LIBRARIES`) with `LARP_METAL_TRAIL=each` puts a barrier and a timestamp behind every dispatch and says of a commit the card ends which piece of work was the first not done; `LARP_NAME_THREADS=1` has the layer name the thread that asks the host for a pipeline after the title's program, and the tool names Metal's pipeline by it. (It costs two thirds of the frame rate.) Two ways that did not work: Metal's shader validation compiled into every compute pipeline ends Metal's compiler service on the title's large programs (`llvm::report_bad_alloc_error` under `ScalarEvolution`, after minutes each), and with the validation merely switched on for the process (`MTL_SHADER_VALIDATION=1`, default state none, a handful of small programs chosen) the title's first screen took sixteen minutes over its pipelines and then drew a frame every thirty seconds. And the kernel's log is no sign: `IOGPUCommandDescriptor::prepare ... preparedBytes != requiredBytes` comes 100 to 850 times a minute in every run, with errors and without.
+
+Not looked at yet: which load of `RaytraceShadows_*` it is; what `LaserLightShadowRaytracing`'s 32 rays meet that the other programs' rays do not (its lights' records, its mask 0xD5, a closest hit over the whole top level); the 9,000 buffers of 4.12 against one heap of D3DMetal's choosing.
 
 ### 7.2 The world's start
 
@@ -328,7 +362,9 @@ Not found. One reading of the hangs that fits what 7.1 measured (they end about 
 - Work in flight while the layer goes on: with every submission waited for (`LARP_GPU_TIMING=1`, which also means no view slot changes and nothing is let go while a list runs), two of five starts took their four page faults.
 - The order of dispatches inside a compute pass: with a barrier behind every dispatch of every compute encoder, on top of every pass waiting for all before it (`LARP_METAL_SERIAL=each`, 688,448 such barriers in a run), the first start took its four page faults.
 
-What is left is what a single program reads. Metal's shader validation would name it (`MTL_SHADER_VALIDATION=1`, with `MTL_SHADER_VALIDATION_RESOURCE_USAGE=1` and `MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`: D3DMetal's process says "Metal GPU Validation Enabled"), but with it Metal compiles every pipeline again at about three a second, eight hours for the 88,000 the layer makes before the title takes input. It needs to be kept to the compute pipelines (a shim that turns it off in the render pipelines' descriptors), which is the next thing to build.
+**Where the card was (2026-12-07, upstream bcbd0f1; `tools/macos/metal-trail.m` with `each`, 7.1).** The page-faulted commits of the start, two caught, are the meshlet culling's and little else: `CS_BatchCullInitArgs` (16 groups), then for each batch the indirect dispatches of `CS_BatchCullMeshlets`, `CS_BatchCullPreSkinnedMeshlets` and `CS_BatchCullInitArgs`, 13 to 50 records in all, ended by the fault within a millisecond; in the one with timestamps the first dispatch not done was `CS_BatchCullPreSkinnedMeshlets` (its record lies where the CPU cannot read, so it may have asked for no group). The hung commits of the start, three caught, all with host ray tracing, last 133 to 147 ms and stop at the same place: behind the reflections' trace (`RaytraceVBuffer_*`, done) and `CS_DeferredFallbacksWater_SkyProbe` (done), `CS_GenerateShaderBinOffsets` (257 groups of 64) is the first dispatch not done, and `CS_ClearShaderBinCoordCounts` and `CS_GenerateShaderBins_Tiled` behind it are not either. Neither program has been read yet.
+
+What is left is what a single program reads. Metal's shader validation does not get to name it: kept to the compute pipelines, or to a few of them, it was tried and is of no use here (7.1).
 
 ### 7.3 Mesh programs over Metal's output limit in any order
 
