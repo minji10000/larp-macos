@@ -33,6 +33,8 @@ tools/macos/larp.sh pads                              # the Mac's game pads, and
 tools/macos/bench.sh "/path/to/title/game_scarlett_master.exe"   # into the world, measured there (section 6)
 ```
 
+The same and the rest (ray tracing on, stopping a run, reading its log, the fault tools, a pull of upstream), each with what it does: [macos-commands.md](macos-commands.md).
+
 `larp.sh` keeps what a run makes outside the checkout, under `~/Library/Application Support/larp-macos` (`LARP_MACOS_HOME`): the Wine prefix, `cache/` (translated shaders, compiled pipelines) and `data/` (saves, settings). It starts a title at `LARP_RESOLUTION=1920x1080` unless you set one (`title` for the title's own 3840x2160), keeps the Mac awake for the run, and ends a title left over in the prefix first.
 
 Results on the Mac above:
