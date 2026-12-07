@@ -220,7 +220,7 @@ In the boat scene the water is then drawn to the camera, with the sky in it and 
 
 Finding out which of the title's rays the card survives took a restart for every set tried (7.1), and with host ray tracing a start is itself a throw of the dice (7.2). So where D3DMetal is asked for ray tracing, each replacement program that traces rays is now made twice: as it traces, and as its miss-only variant of 4.19, a second host pipeline of the same root signature (`pipeline/host.rs`; the variant binds nothing the other does not). Which of the two a dispatch runs is asked at each dispatch (`HostPipeline::pso_now`), by a bit a program that is one of 64 in ten families (`shader_replace::TRACE_FAMILIES`: reflections, light probes, gathers, sun shadows, local light shadows, distant shadows, light cache shadows, the two screen shadow programs, the laser lights' shadow program, others). `LARP_RT_LIVE=0` keeps one form, as before.
 
-A family is switched from two places: a line `rays <family> traced`, `miss` or `auto` in `LARP_PIPELINES_FILE`, and the settings menu (`F10`), which under Wine on macOS has a tab **Mac**, second in its strip:
+A family is switched from two places: a line `rays <family> traced`, `miss` or `auto` in `LARP_PIPELINES_FILE`, and the settings menu (`F10`), which under Wine on macOS has a tab **Mac**, second in its strip. The tab is in the menu's new look, not in the classic panel a first start shows (tabs Picture, Controls, Untested): the last row but two of the classic panel's Picture page, "Menu style", switches to the new look, and `M` switches back. Its rows:
 
 | Row | Values | Takes effect |
 |---|---|---|
