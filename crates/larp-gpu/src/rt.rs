@@ -220,6 +220,12 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether host ray tracing is made: the title's rays then run, and the
+/// stand-in for their light (`crate::ambient`) does not.
+pub(crate) fn traces() -> bool {
+    made().is_some()
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;

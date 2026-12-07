@@ -3074,6 +3074,13 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        // The sky dome the ambient light follows (`crate::ambient`).
+        if crate::ambient::wanted()
+            && crate::pipeline::ambient_role(self.pipeline as This) & crate::ambient::DRAWS_SKY != 0
+            && let Some(&sky) = self.targets.first()
+        {
+            crate::ambient::sky_drawn(sky);
+        }
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }
@@ -4259,6 +4266,63 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.ambient(list);
+    }
+
+    /// After a dispatch: the stand-in for ray-traced indirect light
+    /// (`crate::ambient`), if the program is one it follows. Its pass sets
+    /// a view heap, a compute root signature and a pipeline of its own: the
+    /// title's are set again by the next draw or dispatch.
+    fn ambient(&mut self, list: &HostList) {
+        if !crate::ambient::wanted() {
+            return;
+        }
+        let role = crate::pipeline::ambient_role(self.pipeline as This);
+        if role & (crate::ambient::RESOLVES | crate::ambient::ENDS_REFLECTIONS) == 0 || !crate::ambient::on() {
+            return;
+        }
+        let Some(stage) = crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.stages.first()) else {
+            return;
+        };
+        // The texture viewed at a place of one of the program's tables, if
+        // its code uses that place as `kind`.
+        let image = |kind: ResourceType, (slot, offset): (u8, u32)| -> Option<This> {
+            stage.translated().used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u32::from(u.slot), u.table_offset_dwords) == (u32::from(slot), offset)
+            })?;
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            // A texture the title placed in memory itself: the resource
+            // made for that memory.
+            let placed = crate::descriptor::host::placed_texture(&view);
+            let texture = match (placed.as_ref().unwrap_or(&view), kind) {
+                (&View::Unordered(r, ..), ResourceType::Uav) => r,
+                (&View::Shader(r, _), ResourceType::Srv) => r,
+                _ => 0,
+            };
+            (texture != 0).then_some(texture as This)
+        };
+        let recorded = if role & crate::ambient::RESOLVES != 0 {
+            match image(ResourceType::Uav, crate::ambient::LIGHT) {
+                Some(light) => crate::ambient::raise(list, light, image(ResourceType::Srv, crate::ambient::DEPTH)),
+                None => {
+                    once!("no ambient light: the resolve's light image is not at its place in the table");
+                    false
+                }
+            }
+        } else {
+            // The reflections, held to the light around.
+            match image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
+                Some(reflections) => crate::ambient::hold(list, reflections),
+                None => false,
+            }
+        };
+        if recorded {
+            self.host_compute_lost();
+            self.host_heaps = [0; 2];
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6996,6 +7060,7 @@ impl State {
         if kind == DISPATCH {
             crate::dispatchstat::note(p, None);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.ambient(list);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

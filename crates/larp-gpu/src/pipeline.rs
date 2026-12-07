@@ -552,8 +552,24 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// What its programs are to the stand-in for ray-traced indirect light
+    /// ([`ambient_role`]), found at the first ask.
+    ambient: OnceLock<u8>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
+
+/// What the title pipeline's programs are to the stand-in for ray-traced
+/// indirect light (`crate::ambient`): bits, 0 for nothing. Found by the
+/// names in its containers the first time a dispatch or draw asks.
+pub(crate) fn ambient_role(this: This) -> u8 {
+    if this.is_null() {
+        return 0;
+    }
+    let p = pipeline(this);
+    *p.ambient.get_or_init(|| {
+        p.shaders.iter().fold(0, |role, s| role | crate::ambient::role_of(s.stage, &s.hash, &s.container))
+    })
+}
 
 /// Stage names, in description order.
 const GRAPHICS_STAGES: [&str; 5] = ["vertex", "pixel", "domain", "hull", "geometry"];
@@ -760,6 +776,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        ambient: OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

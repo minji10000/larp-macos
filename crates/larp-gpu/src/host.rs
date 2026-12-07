@@ -2537,6 +2537,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            crate::ambient::announce(&host);
             Some(host)
         }
         Err(e) => {
@@ -17224,6 +17225,10 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            // The sky dome's mean, for the stand-in for ray-traced indirect
+            // light (nothing while that is off); what follows sets its own
+            // heaps, root signatures and pipelines.
+            crate::ambient::mean(self, copy);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();

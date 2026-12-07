@@ -992,6 +992,20 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// A wait of the layer's own between two compute passes that use one image
+/// through unordered access with no change of layout (`crate::ambient`: the
+/// title's program that wrote it, the layer's pass over it, what the title
+/// records next): compute writes before, compute reads and writes after.
+pub(crate) fn between_unordered(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "wait (ours, between passes over one unordered image): global compute to compute".to_owned());
+    let global = Global {
+        sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+        access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+    };
+    record(&list.list7, &[global], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
