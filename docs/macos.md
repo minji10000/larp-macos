@@ -389,6 +389,8 @@ Not found. One reading of the hangs that fits what 7.1 measured (they end about 
 
 What is left is what a single program reads. Metal's shader validation does not get to name it: kept to the compute pipelines, or to a few of them, it was tried and is of no use here (7.1).
 
+**A restart of the Mac does not help** (2026-12-08, upstream ec5e99e, host ray tracing with the three programs of 7.1 missing): the two starts made right after one, with nothing else having used the card. The first took a page fault as the world loaded and stood still (`stall: no frame begun for 20 s`, the relay thread in `CardWait`), and the title's watchdog ended it. The second reached the world, took eight page faults in its first two minutes there and five more two and a half minutes later, and was ignored from then on. So what is left on the card by earlier runs is not what the faults come from.
+
 ### 7.3 Mesh programs over Metal's output limit in any order
 
 143 mesh programs are over Metal's 32,768 bytes even in their smallest order (4.6), at 260 to 292 bytes a vertex against the 256 that fit: 282 of a run's pipelines are still refused, and their draws dropped. They are variants of the character, mirror-reflection and lit-transform families (`PedTransform*Fire`, `*_Decals`, `MirrorReflectionPedTransform*`, `TransformLit`), not the common ones. What each needs, counted over the 173 such pairs of mesh and pixel program in a run's pipelines:
