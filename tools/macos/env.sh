@@ -78,6 +78,24 @@ if [ ! -f "$LARP_PADS_TOOL" ] || [ "$ROOT/tools/macos/pads.m" -nt "$LARP_PADS_TO
         -o "$LARP_PADS_TOOL" "$ROOT/tools/macos/pads.m" || LARP_PADS_TOOL=
 fi
 
+# The tool that begins the Xbox protocol with a USB pad that speaks only it
+# (`pad-wake.c`), which moves some pads to a mode the Mac has a driver for.
+# It needs libusb (`brew install libusb`); without it such a pad stays unseen.
+LARP_PAD_WAKE_TOOL="$ROOT/target/macos/larp-pad-wake"
+if [ ! -f "$LARP_PAD_WAKE_TOOL" ] || [ "$ROOT/tools/macos/pad-wake.c" -nt "$LARP_PAD_WAKE_TOOL" ]; then
+    usb=""
+    for prefix in "${LIBUSB_PREFIX:-}" /opt/homebrew/opt/libusb /usr/local/opt/libusb; do
+        [ -n "$prefix" ] && [ -f "$prefix/include/libusb-1.0/libusb.h" ] && { usb="$prefix"; break; }
+    done
+    if [ -n "$usb" ]; then
+        mkdir -p "$ROOT/target/macos"
+        /usr/bin/clang -O2 -I"$usb/include/libusb-1.0" -L"$usb/lib" -Wl,-rpath,"$usb/lib" -lusb-1.0 \
+            -o "$LARP_PAD_WAKE_TOOL" "$ROOT/tools/macos/pad-wake.c" 2>/dev/null || LARP_PAD_WAKE_TOOL=
+    else
+        LARP_PAD_WAKE_TOOL=
+    fi
+fi
+
 # Game pads for the run that follows (docs/macos.md, "Game pads"). Wine's
 # HID bus leaves pads to SDL, and SDL leaves a pad to Apple's GameController
 # framework when that says it supports the pad's HID device. For a pad the
@@ -88,6 +106,19 @@ fi
 # `pads.txt` and, if it is there, LARP_MACOS_HOME/gamecontrollerdb.txt.
 # Prints what it found and chose.
 larp_pads() {
+    # A pad in its Xbox mode is asked to begin the protocol first; one that
+    # answers by changing its mode is back on the bus a second or two later.
+    if [ -n "$LARP_PAD_WAKE_TOOL" ] && [ "${LARP_PAD_WAKE:-1}" != 0 ]; then
+        woken="$("$LARP_PAD_WAKE_TOOL" 2>/dev/null || true)"
+        if [ -n "$woken" ]; then
+            printf '%s\n' "$woken" | sed 's/^woken /pads: began the Xbox protocol with /'
+            tries=0
+            while [ $tries -lt 8 ] && ! "$LARP_PADS_TOOL" 2>/dev/null | grep -q '^pad '; do
+                sleep 0.5
+                tries=$((tries + 1))
+            done
+        fi
+    fi
     found=""
     [ -z "$LARP_PADS_TOOL" ] || found="$("$LARP_PADS_TOOL" 2>/dev/null || true)"
     [ -z "$found" ] || printf '%s\n' "$found"
