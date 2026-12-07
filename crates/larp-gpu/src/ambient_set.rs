@@ -184,7 +184,10 @@ void main(uint3 at : SV_DispatchThreadID) {
         for (int x = 0; x < N; x++) {
             // The sun's own texels are held down: it lights by itself.
             float3 there = sky.Load(int4((x * 2 + 1) * width / (N * 2), (y * 2 + 1) * height / (N * 2), 0, 0)).rgb;
-            sum += clamp(there, 0.0, 8.0);
+            // (By comparisons: a texel that is no number counts as 0 whatever
+            // the host's `clamp` makes of one.)
+            there = float3(there.r > 0.0 ? there.r : 0.0, there.g > 0.0 ? there.g : 0.0, there.b > 0.0 ? there.b : 0.0);
+            sum += float3(there.r < 8.0 ? there.r : 8.0, there.g < 8.0 ? there.g : 8.0, there.b < 8.0 ? there.b : 8.0);
         }
     kept.Store3(0, asuint(sum / (N * N)));
 }
@@ -214,7 +217,8 @@ ByteAddressBuffer kept : register(t1);
 float3 from_around() {
     float3 tint = float3(tint_r, tint_g, tint_b);
     if (gain <= 0.0) return tint * level;
-    float3 mean = max(asfloat(kept.Load3(0)), 0.0);
+    float3 mean = asfloat(kept.Load3(0));
+    mean = float3(mean.r > 0.0 ? mean.r : 0.0, mean.g > 0.0 ? mean.g : 0.0, mean.b > 0.0 ? mean.b : 0.0);
     float m = dot(mean, float3(0.2126, 0.7152, 0.0722));
     // The sky's colour, half washed out (the ground lights too); a dark
     // sky has none worth following.
@@ -327,6 +331,56 @@ pub(crate) fn constants(p: &Pass) -> [u32; CONSTANTS] {
     }
     out[13..15].copy_from_slice(&p.size);
     out
+}
+
+/// What the text of `LARP_AMBIENT_FILE` sets in a running game, over what the
+/// variables say: one setting a line, `#` starts a comment, a line that does
+/// not read is passed over, and what the file does not name stays as the
+/// variables have it.
+///
+/// ```text
+/// off | on                   nothing is recorded | as the variables say
+/// sky off | sky <gain> <least> <power>
+/// level <level>              the constant light's level
+/// tint <r> <g> <b>
+/// shade <strength> <radius> <near> <tangent>
+/// reflect <part>             0 leaves the reflections alone
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Live {
+    pub(crate) off: bool,
+    pub(crate) level: Option<f32>,
+    pub(crate) tint: Option<[f32; 3]>,
+    /// `Some(None)`: `sky off`.
+    pub(crate) follow: Option<Option<[f32; 3]>>,
+    pub(crate) shade: Option<[f32; 4]>,
+    pub(crate) keep: Option<f32>,
+}
+
+pub(crate) fn live(text: &str) -> Live {
+    let mut live = Live::default();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut words = line.split_whitespace();
+        let Some(key) = words.next() else { continue };
+        let rest: Vec<&str> = words.collect();
+        let numbers: Vec<f32> = rest.iter().filter_map(|w| w.parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+        if numbers.len() != rest.len() && !(key.eq_ignore_ascii_case("sky") && rest.len() == 1) {
+            continue;
+        }
+        match (key.to_ascii_lowercase().as_str(), &numbers[..]) {
+            ("off", []) => live.off = true,
+            ("on", []) => live.off = false,
+            ("sky", []) if rest.first().is_some_and(|w| w.eq_ignore_ascii_case("off")) => live.follow = Some(None),
+            ("sky", &[gain, least, power]) => live.follow = Some(Some([gain, least, power])),
+            ("level", &[level]) if level >= 0.0 => live.level = Some(level),
+            ("tint", &[r, g, b]) => live.tint = Some([r, g, b]),
+            ("shade", &[s, r, n, t]) => live.shade = Some([s, r, n, t]),
+            ("reflect", &[part]) if part >= 0.0 => live.keep = Some(part),
+            _ => {}
+        }
+    }
+    live
 }
 
 /// The line logged once at start when the stand-in may run.
@@ -473,6 +527,31 @@ mod tests {
             assert!(source.is_ascii());
         }
         assert!(source().contains("register(t1)") && source().contains("numthreads(8, 8, 1)"));
+    }
+
+    /// The file names settings by a word; what it does not name, or names
+    /// with numbers that do not read, stays unset.
+    #[test]
+    fn the_file_sets_what_its_lines_name() {
+        assert_eq!(live(""), Live::default());
+        assert_eq!(live("off\n"), Live { off: true, ..Live::default() });
+        assert_eq!(live("off\non # back\n"), Live::default());
+        let set = live("sky 0.2 0.01 0.5\nlevel 0.3\ntint 1 0.9 0.8\nshade 0 0.6 0.1 0.45\nreflect 0\n");
+        assert_eq!(
+            set,
+            Live {
+                off: false,
+                level: Some(0.3),
+                tint: Some([1.0, 0.9, 0.8]),
+                follow: Some(Some([0.2, 0.01, 0.5])),
+                shade: Some([0.0, 0.6, 0.1, 0.45]),
+                keep: Some(0.0),
+            }
+        );
+        assert_eq!(live("SKY Off"), Live { follow: Some(None), ..Live::default() });
+        for unread in ["level", "level x", "level -1", "level 1 2", "sky 1 2", "sky on", "tint 1 2", "reflect inf", "bright 3"] {
+            assert_eq!(live(unread), Live::default(), "{unread}");
+        }
     }
 
     #[test]

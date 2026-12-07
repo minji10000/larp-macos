@@ -44,7 +44,9 @@
 //! - The light image and the depth image are used in the layouts the
 //!   title's program just used them in (unordered access, a shader's read):
 //!   no texture barrier of the layer's.
-//! - No file read to tune a running game.
+//! - The file that tunes a running game (`LARP_AMBIENT_FILE`) is read in
+//!   every build, names its settings by a word, and can turn the stand-in
+//!   off and on.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -77,10 +79,49 @@ pub(crate) fn wanted() -> bool {
     asked().unwrap_or_else(larp_core::host::on_macos)
 }
 
-/// Whether the stand-in records its passes now: wanted, and no host ray
-/// tracing made.
+/// Whether the stand-in records its passes now: wanted, not turned off in
+/// `LARP_AMBIENT_FILE`, and no host ray tracing made.
 pub(crate) fn on() -> bool {
-    wanted() && !crate::rt::traces()
+    wanted() && !live().off && !crate::rt::traces()
+}
+
+/// What `LARP_AMBIENT_FILE=<file>` last set (`set::live`): the file is read
+/// twice a second, to switch the stand-in and tune it by eye in a running
+/// game. Nothing where the variable is unset.
+static LIVE: Mutex<set::Live> = Mutex::new(set::Live {
+    off: false,
+    level: None,
+    tint: None,
+    follow: None,
+    shade: None,
+    keep: None,
+});
+
+fn live() -> set::Live {
+    *LIVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Starts the thread that reads `LARP_AMBIENT_FILE`, if it names a file.
+fn follow_file() {
+    let Some(file) = std::env::var_os("LARP_AMBIENT_FILE").filter(|f| !f.is_empty()) else { return };
+    let path = std::path::PathBuf::from(file);
+    tracing::info!(file = %path.display(), "ambient light: its settings are read from a file twice a second (LARP_AMBIENT_FILE)");
+    let read = move || {
+        loop {
+            let text = std::fs::read(&path).unwrap_or_default();
+            let new = set::live(&String::from_utf8_lossy(&text));
+            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            if *live != new {
+                tracing::info!(?new, "ambient light: set from the file");
+                *live = new;
+            }
+            drop(live);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("larp-ambient".into()).spawn(read) {
+        tracing::warn!(error = %e, "ambient light: no thread to read its file");
+    }
 }
 
 /// Says what may run, once, when the host device is ready, and makes the
@@ -93,6 +134,7 @@ pub(crate) fn announce(host: &Host) {
     }
     tracing::info!("{}", set::start_line(asked(), level(), shade(), keep(), follow()));
     let _ = passes(host);
+    follow_file();
 }
 
 /// The hashes (as logged) of the containers found to be programs the
@@ -120,13 +162,13 @@ pub(crate) fn role_of(stage: &str, hash: &str, container: &[u8]) -> u8 {
 /// The level; 0 is no indirect diffuse light at all.
 fn level() -> f32 {
     static LEVEL: OnceLock<f32> = OnceLock::new();
-    *LEVEL.get_or_init(|| set::level(var("LARP_AMBIENT_LEVEL").as_deref()))
+    live().level.unwrap_or_else(|| *LEVEL.get_or_init(|| set::level(var("LARP_AMBIENT_LEVEL").as_deref())))
 }
 
 /// The light's colour: warm white, or what `LARP_AMBIENT_TINT=r,g,b` gives.
 fn tint() -> [f32; 3] {
     static SET: OnceLock<[f32; 3]> = OnceLock::new();
-    *SET.get_or_init(|| set::tint(var("LARP_AMBIENT_TINT").as_deref()))
+    live().tint.unwrap_or_else(|| *SET.get_or_init(|| set::tint(var("LARP_AMBIENT_TINT").as_deref())))
 }
 
 /// The most a reflection may hold, as a part of the ambient light's level:
@@ -140,7 +182,7 @@ fn tint() -> [f32; 3] {
 /// shortcut: stands in for what the title's traced reflections would see.
 fn keep() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
-    *SET.get_or_init(|| set::keep(var("LARP_AMBIENT_REFLECT").as_deref()))
+    live().keep.unwrap_or_else(|| *SET.get_or_init(|| set::keep(var("LARP_AMBIENT_REFLECT").as_deref())))
 }
 
 /// Gain, least level and power with which the light follows the sky
@@ -152,7 +194,7 @@ fn keep() -> f32 {
 /// probes would gather; indoors it is the sky's too.
 fn follow() -> Option<[f32; 3]> {
     static SET: OnceLock<Option<[f32; 3]>> = OnceLock::new();
-    *SET.get_or_init(|| set::follow(var("LARP_AMBIENT_SKY").as_deref()))
+    live().follow.unwrap_or_else(|| *SET.get_or_init(|| set::follow(var("LARP_AMBIENT_SKY").as_deref())))
 }
 
 /// How much less of the light reaches creases and corners, worked out from
@@ -160,7 +202,7 @@ fn follow() -> Option<[f32; 3]> {
 /// shortcut: stands in for the occlusion the title's traced probes carry.
 fn shade() -> [f32; 4] {
     static SET: OnceLock<[f32; 4]> = OnceLock::new();
-    *SET.get_or_init(|| set::shade(var("LARP_AMBIENT_SHADE").as_deref()))
+    live().shade.unwrap_or_else(|| *SET.get_or_init(|| set::shade(var("LARP_AMBIENT_SHADE").as_deref())))
 }
 
 /// The sky dome the title's sky program last drew into: the host copy,

@@ -115,7 +115,9 @@ Wine's HID bus leaves game pads to SDL (the SDL2 2.32.10 this Wine carries), and
 
 `larp.sh run` looks before it starts Wine (`tools/macos/pads.m`): when the Mac has a HID game pad and the GameController framework shows no controller, it sets `SDL_JOYSTICK_MFI=0`; otherwise SDL is left as it is, so pads the framework does show come as before. `LARP_PADS=hid` or `mfi` decides without looking, and `larp.sh pads` prints what a run would find, with each pad's identifier for a mapping. Mappings come from `tools/macos/pads.txt` and, if the file is there, `gamecontrollerdb.txt` in `LARP_MACOS_HOME`.
 
-With that the title's start screen was answered from the pad and its first scene played with it (sticks and A, by hand). Not checked: the other buttons one by one, the triggers' sides, and rumble. A pad still in its Xbox mode is not found; unplugging puts this one back there (7.5).
+With that the title's start screen was answered from the pad and its first scene played with it (sticks and A, by hand). Not checked: the other buttons one by one, the triggers' sides, and rumble.
+
+Unplugging puts this pad back in its Xbox mode, so each time it is plugged in again nothing finds it. `larp.sh` therefore begins the Xbox protocol itself before it looks for pads (`tools/macos/pad-wake.c`, built where the Mac has libusb, `brew install libusb`): for every USB device whose first interface is the protocol's (class ff/47/d0) and that no driver holds, it sets the configuration macOS left unset, claims the interface and sends the protocol's power-on packet (`05 20 00 01 00`). The pad answers with its announcement and leaves the bus; a second or two later it is back as the HID gamepad, which `larp.sh` waits for (up to four seconds). That sequence moved the pad on 2026-12-06 and on 2026-12-07 from a probe outside the repository; the tool in the repository is the same calls and has not met a pad in its Xbox mode yet (it changes its mode only when plugged in again). `LARP_PAD_WAKE=0` leaves pads alone. A game already running does not get the pad: Wine's SDL was told how to take pads when it started.
 
 ### 4.11 Lists of one call are sent one by one
 
@@ -172,6 +174,8 @@ What differs from VIctory-macOS's: it is on by default on a Mac host and never r
 
 Measured in the first playable scene at 1920x1080, same view (the window) in two runs: 27.1 to 27.6 fps without it, 27.8 to 28.2 fps with it, so its cost is inside the noise; no GPU error in either. It is a flat light: no colour from what it bounces off, no light from lamps, no shadow but the creases'. VIctory-macOS has a second stand-in that estimates the light from the frame before (`ambient_estimate.rs`); that is not ported.
 
+`LARP_AMBIENT_FILE=<file>` names a file the layer reads twice a second, to switch the stand-in and tune it by eye in a running game: `off` or `on`, `sky off` or `sky <gain> <least> <power>`, `level <l>`, `tint <r> <g> <b>`, `shade <s> <r> <n> <t>`, `reflect <part>`, one a line; what it does not name stays as the variables have it.
+
 Switches: `LARP_AMBIENT=0` leaves the title's own output (`1` turns the stand-in on on any host without host ray tracing); `LARP_AMBIENT_SKY=off` or `gain,least,power`; `LARP_AMBIENT_LEVEL`, `LARP_AMBIENT_TINT=r,g,b` for the constant light; `LARP_AMBIENT_SHADE=strength,radius,near,tangent`; `LARP_AMBIENT_REFLECT=<part>` (0 leaves reflections alone).
 
 ## 5. Switches
@@ -192,6 +196,7 @@ Switches: `LARP_AMBIENT=0` leaves the title's own output (`1` turns the stand-in
 | `LARP_INSERT_LIBRARIES` | unset | libraries of one's own for the title's process (a tracer); `larp.sh` puts them into `DYLD_INSERT_LIBRARIES`, which macOS hands on through no shell |
 | `LARP_SHADER_SAVE_FAILED` | unset | a folder for the title's shader containers that do not translate |
 | `LARP_PADS` | `auto` in `larp.sh` | `hid` has SDL take game pads from IOHID (`SDL_JOYSTICK_MFI=0`), `mfi` leaves them to the GameController framework; unset, `larp.sh` looks and chooses (4.10) |
+| `LARP_PAD_WAKE` | `1` in `larp.sh` | `0`: `larp.sh` does not begin the Xbox protocol with USB pads that speak only it (4.10) |
 | `LARP_METAL_PROFILE` | unset | a file for the card's time by kind of work (6.3) |
 | `LARP_DISPATCH_STATS` | unset | a file for the dispatches by host pipeline (6.3) |
 | `LARP_PIPELINE_STATES` | unset | a file, or `stderr`, for a line per graphics pipeline before the host is asked (6.3) |
@@ -302,7 +307,7 @@ What is left is what a single program reads. Metal's shader validation would nam
 
 ### 7.5 Smaller
 
-- A game pad that speaks only the Xbox protocol on USB (a GameSir G7 Pro when plugged in, 4.10) is not found: macOS has no driver for it, and nothing in the repository starts the protocol with it, which is what moved this pad to its HID mode. Which step of that does it (opening it, claiming its interface, the first packet) is not known.
+- A game pad that speaks only the Xbox protocol on USB and does not change its mode when a host begins that protocol stays unseen: macOS has no driver for it. (`larp.sh` begins the protocol, 4.10, which is enough for the GameSir G7 Pro tried here; which of its steps does it, the configuration, the claim or the first packet, is not known.)
 - 29 compute programs do not translate (`malformed shader: no DXIL part`): the title's FSR 4 passes (`fsr4_model_v07_fp8_no_scale_pass<n>`), whose containers hold an `ACCC` part and no DXIL (`LARP_SHADER_SAVE_FAILED` wrote them out). Their dispatches are dropped.
 - `LARP_CARD_TIMES` has only zeros here (section 3), and the one run with it stood still twelve seconds into the world.
 - With `D3DM_MTL4=0` host ray tracing refuses structures (their host size is larger than the range the title gave) and the one run stood still.
