@@ -49,7 +49,9 @@ fn mesh_requires_link(dxil: &[u8]) -> Result<bool, ShaderError> {
 }
 
 /// The bytes Metal counts for the outputs of the translated mesh program `dxil`, by its own
-/// layout ([`super::mesh_size`]): what its pipeline is refused for past 32,768.
+/// layout ([`super::mesh_size`]): what its pipeline is refused for past 32,768. Metal lays the
+/// outputs out in the order of the program's elements, which is the order of `PSV0`
+/// ([`psv_outputs`]) and not of `OSG1`.
 pub fn mesh_metal_bytes(dxil: &[u8]) -> Result<u32, ShaderError> {
     use super::mesh_size::{record_bytes, total_bytes};
     let c = Container::parse(dxil)?;
@@ -58,8 +60,57 @@ pub fn mesh_metal_bytes(dxil: &[u8]) -> Result<u32, ShaderError> {
         .ok_or(ShaderError::Malformed("missing mesh PSV"))?
         .data;
     let limits = u32_at(p, 16)?;
-    let (vertex, primitive) = (outputs(&c, FourCC::OSG1)?, outputs(&c, FourCC::PSG1)?);
+    let (vertex, primitive) = psv_outputs(p)?;
     Ok(total_bytes(record_bytes(&vertex), record_bytes(&primitive), limits & 0xffff, limits >> 16))
+}
+
+/// The vertex and primitive outputs of the translated mesh program whose `PSV0` part is `p`,
+/// in the order of its elements, as `container::psv` writes them: kind, register and
+/// components, which is all a size takes. `OSG1` and `PSG1` hold the same rows sorted by
+/// register (`container::signature`), so they do not show the order `mesh_size::fit` chose:
+/// counted from them, a program declared in its smallest order is as large as before it.
+fn psv_outputs(p: &[u8]) -> Result<(Vec<SigElement>, Vec<SigElement>), ShaderError> {
+    const SHORT: ShaderError = ShaderError::Malformed("truncated mesh PSV");
+    let info = u32_at(p, 0)? as usize;
+    let count = |at: usize| p.get(4 + at).map(|&n| usize::from(n)).ok_or(SHORT);
+    let (inputs, outputs, prims) = (count(28)?, count(29)?, count(30)?);
+    // The bindings, the names and the semantic indices, then the elements.
+    let mut at = 4 + info;
+    let bindings = u32_at(p, at)? as usize;
+    at += 4;
+    if bindings > 0 {
+        at += 4 + bindings * u32_at(p, at)? as usize;
+    }
+    at += 4 + u32_at(p, at)? as usize;
+    at += 4 + 4 * u32_at(p, at)? as usize;
+    if inputs + outputs + prims == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let size = u32_at(p, at)? as usize;
+    at += 4;
+    if size < 16 {
+        return Err(SHORT);
+    }
+    let element = |i: usize| -> Result<SigElement, ShaderError> {
+        let e = p.get(at + i * size..).and_then(|e| e.get(..16)).ok_or(SHORT)?;
+        // Rows, the first register, components with the first component and whether it
+        // has a register at all, the kind.
+        let (start, cols, kind) = (e[9], e[10], e[11]);
+        Ok(SigElement {
+            name: "".into(),
+            index: 0,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: (cols & 0x40 != 0).then_some(u32::from(start)),
+            col: cols >> 4 & 3,
+            cols: cols & 0xf,
+            usage: 0,
+            half: false,
+        })
+    };
+    let range = |from: usize, n: usize| (from..from + n).map(element).collect::<Result<Vec<_>, _>>();
+    Ok((range(inputs, outputs)?, range(inputs + outputs, prims)?))
 }
 
 /// Whether the host is Metal and counts the translated mesh program `dxil` over its limit. Such
@@ -246,6 +297,41 @@ mod tests {
         assert!(keep_declared(&sig("sv_unknown", 0, 0), &[]));
         assert!(!keep_declared(&sig("COLOR", 0, 0), &inputs));
     }
+    /// Metal's size is counted in the order of the program's elements (`PSV0`), not of its
+    /// registers (`OSG1`): a position, a clip distance, a float, a float4 and three more
+    /// floats take 92 bytes a vertex by register and 80 with the floats together.
+    #[test]
+    fn metal_bytes_are_counted_in_element_order() {
+        let el = |kind: u8, row: u32, cols: u8| SigElement { kind, row: Some(row), cols, ..sig("TEXCOORD", row, kind) };
+        let by_register = vec![el(3, 0, 4), el(6, 1, 4), el(0, 2, 1), el(0, 3, 4), el(0, 4, 1), el(0, 5, 1), el(0, 6, 1)];
+        let fitted: Vec<SigElement> = [0, 1, 3, 2, 4, 5, 6].iter().map(|&i| by_register[i].clone()).collect();
+        let mesh = |elements: &[SigElement]| {
+            let psv = container::psv(&container::Psv {
+                stage: 13,
+                flag: false,
+                inputs: &[],
+                outputs: elements,
+                prims: &[],
+                mesh: Some((super::super::shader::Mesh { max_vertices: 128, max_primitives: 128, topology: 2 }, 0)),
+                geometry: None,
+                bindings: &[],
+                threads: [128, 1, 1],
+                wave_size: None,
+            });
+            let signature = container::signature(elements, false);
+            container::build(&[(b"PSV0", psv.as_slice()), (b"OSG1", signature.as_slice())])
+        };
+        assert_eq!(mesh_metal_bytes(&mesh(&by_register)).unwrap(), 92 * 128);
+        assert_eq!(mesh_metal_bytes(&mesh(&fitted)).unwrap(), 80 * 128);
+        // The registers' part has the same rows for both: register and mask, in that order.
+        let rows = |dxil: &[u8]| -> Vec<Vec<u8>> {
+            let c = Container::parse(dxil).unwrap();
+            let d = c.part(FourCC::OSG1).unwrap().data;
+            (0..7).map(|i| d[8 + 32 * i + 20..8 + 32 * i + 25].to_vec()).collect()
+        };
+        assert_eq!(rows(&mesh(&by_register)), rows(&mesh(&fitted)));
+    }
+
     #[test]
     fn declared_contract_rejects_geometry_and_retained_signature_changes() {
         let mut position = sig("SV_Position", 0, 3);

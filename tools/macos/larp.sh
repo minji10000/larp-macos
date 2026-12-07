@@ -67,8 +67,9 @@ if [ "${1:-}" = run ]; then
     # the card faults within minutes: a compute program's ray query reads
     # memory that is not mapped, or the card cannot stop the program, macOS
     # restarts the GPU, and after a few restarts it ignores what the title
-    # submits (docs/macos.md, 7.1). Without it the title's own lighting
-    # that needs no rays is all there is: interiors are darker.
+    # submits (docs/macos.md, 7.1). Without it an ambient light of the
+    # layer's stands in for the title's traced light (docs/macos.md, 4.17;
+    # LARP_AMBIENT=0 for none: interiors are then nearly black).
     export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
     # The game pads, as Wine's HID bus is to take them (`env.sh`).
     larp_pads >&2
