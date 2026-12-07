@@ -865,6 +865,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
+            name_thread(shaders);
             let made = super::blobs::pipeline(
                 &name,
                 "compute",
@@ -1360,6 +1361,26 @@ fn mesh_pipeline(
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+    }
+}
+
+/// `LARP_NAME_THREADS=1`: the thread is named after the compute pipeline it
+/// is about to ask the host for (`[compute <hash>]`), and keeps the name
+/// until its next. A tool inside the process that sees the host's own
+/// calls and not the layer's reads the name there: under D3DMetal the
+/// host compiles on the calling thread, and Wine gives the name to the
+/// system's thread (`tools/macos/metal-validate.m`; docs/macos.md).
+fn name_thread(shaders: &[Arc<Shader>]) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| larp_core::switch::on("LARP_NAME_THREADS")) {
+        return;
+    }
+    let name: Vec<u16> = format!("{shaders:?}").encode_utf16().chain([0]).collect();
+    // SAFETY: a string that ends in a zero and outlives the call; the
+    // current thread's pseudo handle.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadDescription};
+        SetThreadDescription(GetCurrentThread(), name.as_ptr());
     }
 }
 
