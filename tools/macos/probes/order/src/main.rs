@@ -7,7 +7,10 @@
 //!   wine .../order.exe [rounds] [groups] queues
 //!       the same across two queues, with and without a wait for the first's fence
 //!   wine .../order.exe nulls <0|1> <byte> <read|store>
-//!       a read or store through a view of 4096 bytes (0) or a null view (1), in a table
+//!       a read or store through a view of 4096 bytes (0) or a null view (1), in a table;
+//!       ORDERTEST_TYPED=1: through typed views (`Buffer<float4>`), at an element's index
+//!   wine .../order.exe texload <x> <y> <level>
+//!       a texture's Load past its edges or at a level it does not have
 //!   wine .../order.exe rootview <valid|null> <byte> <read|store>
 //!       the same through a root view; ORDERTEST_DXIL=<folder> takes probe.dxil and put.dxil
 //!       (the two programs of `ROOTS` compiled to DXIL) in place of DXBC
@@ -20,7 +23,14 @@
 //!       ray queries at what a view slot can hold where a structure is expected, at geometry
 //!       and instances as unfilled data leaves them, and with rays D3D12 leaves undefined
 //!       (the cases are listed at the mode, the rays in `rays.hlsl`); needs rays.dxil in
-//!       ORDERTEST_DXIL and D3DM_SUPPORT_DXR=1
+//!       ORDERTEST_DXIL and D3DM_SUPPORT_DXR=1. As the title's programs ask them:
+//!       ORDERTEST_RAYFLAGS=<n> the ray's flags, ORDERTEST_NONOPAQUE=1 geometry whose every
+//!       triangle is a candidate, ORDERTEST_MOST=<n> the passes a candidate loop may make
+//!       (8 unless set; a title's has no such end), ORDERTEST_COMMIT=<n> and ORDERTEST_ABORT=1
+//!       a loop that commits its nth candidate and ends the query, ORDERTEST_REFIT=<kind> the
+//!       bottom level updated in place by every list (ORDERTEST_REFIT_TOP=1: and the top
+//!       level built again). It prints the longest candidate loop and how many rays the
+//!       loop's own end ended
 //!
 //! One case a process for the last four: a fault ends more than the case.
 //!
@@ -361,7 +371,7 @@ fn main() {
             alloc.Reset().unwrap();
             list.Reset(&alloc, None).unwrap();
             list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            list.CopyBufferRegion(&back, 0, &out, 0, 16);
             list.Close().unwrap();
             gpu.run(&[&list]);
             gpu.idle();
@@ -539,7 +549,7 @@ RWByteAddressBuffer result : register(u1);
             list.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
             list.Dispatch(1, 1, 1);
             list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            list.CopyBufferRegion(&back, 0, &out, 0, 16);
             list.Close().unwrap();
             gpu.run(&[&list]);
             gpu.idle();
@@ -720,7 +730,9 @@ RWByteAddressBuffer result : register(u1);
             let vertices = upload(std::slice::from_raw_parts(corners.as_ptr().cast::<u8>(), corners.len() * 4));
             let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-                Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+                // ORDERTEST_NONOPAQUE=1: every triangle a ray crosses is a candidate the program
+                // is asked about (a title's alpha-tested geometry), 1,024 of them for a plain ray.
+                Flags: if std::env::var_os("ORDERTEST_NONOPAQUE").is_some() { D3D12_RAYTRACING_GEOMETRY_FLAG_NONE } else { D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE },
                 Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                     Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                         Transform3x4: 0,
@@ -733,12 +745,18 @@ RWByteAddressBuffer result : register(u1);
                     },
                 },
             };
+            // ORDERTEST_REFIT=<nan|inf|huge|noise|point>: the bottom level is built to be updated,
+            // and every list updates it in place ahead of its rays (a title's skinned geometry),
+            // by turns over the corners it was built with and over corners a third of whose
+            // triangles hold that; ORDERTEST_REFIT_TOP=1 builds the top level again behind it.
+            let refit = std::env::var("ORDERTEST_REFIT").ok().filter(|k| !k.is_empty());
+            let refit_top = std::env::var_os("ORDERTEST_REFIT_TOP").is_some();
             let bottom_inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: if refit.is_some() { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE } else { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE },
                 NumDescs: 1,
                 DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
                 Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
-                ..Default::default()
             };
             let (bottom, bottom_scratch, bottom_bytes) = build(&bottom_inputs, &mut gpu);
             // The one instance: at the origin; its mask and bottom level by the case.
@@ -886,6 +904,49 @@ RWByteAddressBuffer result : register(u1);
                 // where it lies (churn-bottom: the top level stays as first built), then the
                 // top level where it lies (churn-both), with a UAV barrier behind each build
                 // (churn-both-barriers), as D3D12 asks between a build and what reads it.
+                if let (Some(kind), Some(bottom)) = (&refit, &bottom) {
+                    let mut at = std::ptr::null_mut();
+                    vertices.Map(0, None, Some(&mut at)).unwrap();
+                    let at = at.cast::<f32>();
+                    let wild = lists % 2 == 0;
+                    let mut noise = 0x2545_F491u32 ^ lists as u32;
+                    for (i, good) in corners.iter().enumerate() {
+                        let value = if !wild || (i / 9) % 3 != 1 {
+                            *good
+                        } else {
+                            match kind.as_str() {
+                                "nan" => f32::NAN,
+                                "inf" => if i % 2 == 0 { f32::INFINITY } else { f32::NEG_INFINITY },
+                                "huge" => if i % 2 == 0 { 3e38 } else { -3e38 },
+                                "noise" => {
+                                    noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                    f32::from_bits(noise)
+                                }
+                                "point" => 0.5,
+                                other => panic!("ORDERTEST_REFIT: nan, inf, huge, noise or point, not {other}"),
+                            }
+                        };
+                        *at.add(i) = value;
+                    }
+                    vertices.Unmap(0, None);
+                    let mut inputs = bottom_inputs;
+                    inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
+                    let l4: ID3D12GraphicsCommandList4 = list.cast().expect("ID3D12GraphicsCommandList4");
+                    l4.BuildRaytracingAccelerationStructure(
+                        &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                            DestAccelerationStructureData: bottom.GetGPUVirtualAddress(),
+                            Inputs: inputs,
+                            SourceAccelerationStructureData: bottom.GetGPUVirtualAddress(),
+                            ScratchAccelerationStructureData: bottom_scratch.GetGPUVirtualAddress(),
+                        },
+                        None,
+                    );
+                    list.ResourceBarrier(&[uav_barrier()]);
+                    if refit_top {
+                        again(&list, &top_inputs, top.as_ref().unwrap(), &top_scratch);
+                        list.ResourceBarrier(&[uav_barrier()]);
+                    }
+                }
                 if case.starts_with("churn") {
                     if let Some(bottom) = &bottom {
                         again(&list, &bottom_inputs, bottom, &bottom_scratch);
@@ -903,7 +964,15 @@ RWByteAddressBuffer result : register(u1);
                 list.SetDescriptorHeaps(&[Some(heap.clone())]);
                 list.SetComputeRootSignature(&root);
                 let below = if lists % 2 == 1 { other_below } else { bottom_at };
-                let constants = [0u32, kind, f32::NAN.to_bits(), f32::INFINITY.to_bits(), below as u32, (below >> 32) as u32, 0xFF, 0];
+                // ORDERTEST_MOST: the passes of its candidate loop a ray may make (8, as the cases
+                // of 7.1 were run; a title's loop has no such end). ORDERTEST_RAYFLAGS: the ray's flags.
+                let most: u32 = std::env::var("ORDERTEST_MOST").ok().and_then(|m| m.parse().ok()).unwrap_or(8);
+                let flags: u32 = std::env::var("ORDERTEST_RAYFLAGS").ok().and_then(|m| m.parse().ok()).unwrap_or(0);
+                // ORDERTEST_COMMIT=<n>: the loop commits its nth candidate; ORDERTEST_ABORT=1: and
+                // ends the query there (`Abort`), then asks it to go on once more, as a loop does.
+                let commit: u32 = std::env::var("ORDERTEST_COMMIT").ok().and_then(|m| m.parse().ok()).unwrap_or(0);
+                let abort = u32::from(std::env::var_os("ORDERTEST_ABORT").is_some());
+                let constants = [0u32, kind | flags << 8, f32::NAN.to_bits(), f32::INFINITY.to_bits(), below as u32, (below >> 32) as u32, 0xFF | (commit & 0xFFFF) << 8 | abort << 24, most];
                 list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                 list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
                 list.SetComputeRootUnorderedAccessView(2, written_into.GetGPUVirtualAddress());
@@ -935,7 +1004,7 @@ RWByteAddressBuffer result : register(u1);
             alloc.Reset().unwrap();
             list.Reset(&alloc, None).unwrap();
             list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            list.CopyBufferRegion(&back, 0, &out, 0, 16);
             list.Close().unwrap();
             gpu.run(&[&list]);
             gpu.idle();
@@ -943,13 +1012,127 @@ RWByteAddressBuffer result : register(u1);
             back.Map(0, None, Some(&mut read)).unwrap();
             let read = read.cast::<u32>();
             let (missed, hit) = (u64::from(*read), u64::from(*read.add(1)));
+            let (longest_loop, ended) = (*read.add(2), *read.add(3));
             let rays = lists * u64::from(groups) * 64;
             println!(
                 "{ray} rays at {case} (bottom level {bottom_bytes} bytes, top level {top_bytes}): {lists} lists of {groups} groups in {seconds} s, longest {longest:.1} ms; \
-                 {rays} rays asked, {hit} hit, {missed} missed{}",
+                 {rays} rays asked, {hit} hit, {missed} missed{}; the longest candidate loop {longest_loop} passes, {ended} rays ended by the loop's own end",
                 if hit + missed == rays % (1 << 32) || hit + missed == rays { "" } else { ": NOT EVERY RAY ANSWERED" },
             );
             drop((top, kept, bottom, instances, vertices, bottom_scratch, top_scratch));
+            return;
+        }
+        // `texload <x> <y> <level>`: a texture's Load at a place past its edges, or at a level it
+        // does not have (64x64, one level). D3D12 gives zeros there; Metal leaves it undefined.
+        if std::env::args().nth(1).as_deref() == Some("texload") {
+            let arg = |n: usize| std::env::args().nth(n).and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            let (x, y, level) = (arg(2), arg(3), arg(4));
+            const TEXLOAD: &str = r#"
+cbuffer C : register(b0) { int x; int y; int level; uint unused; };
+Texture2D<float4> src : register(t0);
+RWByteAddressBuffer result : register(u0);
+[numthreads(1, 1, 1)] void probe(uint3 id : SV_DispatchThreadID) { float4 v = src.Load(int3(x, y, level)); result.Store(0, asuint(v.x)); result.Store(4, 0x600Du); }
+"#;
+            let ranges = [
+                D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0 },
+                D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 1 },
+            ];
+            let params = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 2, pDescriptorRanges: ranges.as_ptr() } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+            ];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 2, pParameters: params.as_ptr(), ..Default::default() };
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+            let mut code = None;
+            let mut errors = None;
+            if let Err(e) = D3DCompile(TEXLOAD.as_ptr().cast(), TEXLOAD.len(), s!("texload"), None, None, s!("probe"), s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors)) {
+                let text = errors.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned());
+                panic!("the shader did not compile: {e} {text:?}");
+            }
+            let code: ID3DBlob = code.unwrap();
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            let texture = {
+                let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 64,
+                    Height: 64,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                let mut r: Option<ID3D12Resource> = None;
+                device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut r).expect("a texture");
+                r.unwrap()
+            };
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let at = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + n * step };
+            device.CreateShaderResourceView(&texture, None, at(0));
+            let out = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            let back = buffer(&device, 4096, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            device.CreateUnorderedAccessView(
+                &out,
+                None::<&ID3D12Resource>,
+                Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 1024, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+                    },
+                }),
+                at(1),
+            );
+            let (alloc, list) = gpu.list();
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, None).unwrap();
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let constants = [x, y, level, 0];
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, 16);
+            list.Close().unwrap();
+            gpu.run(&[&list]);
+            gpu.idle();
+            let mut read = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut read)).unwrap();
+            let read = read.cast::<u32>();
+            let (value, marker) = (*read, *read.add(1));
+            println!(
+                "a texture of 64x64 and one level, loaded at ({x}, {y}) of level {level}: {}",
+                if marker == 0x600D { format!("the program ran to its end (read {value:#x})") } else { "THE PROGRAM DID NOT FINISH".to_owned() },
+            );
             return;
         }
         if std::env::args().nth(1).as_deref() == Some("nulls") {
@@ -957,6 +1140,17 @@ RWByteAddressBuffer result : register(u1);
             let which: u32 = arg(2).parse().unwrap_or(0);
             let offset: u32 = arg(3).parse().unwrap_or(0);
             let store = arg(4) == "store";
+            // ORDERTEST_TYPED=1: the views are typed ones (`Buffer<float4>`, 256 elements of
+            // 16 bytes) and the offset is an element's index: a title's typed loads and stores at an
+            // index it computes, which the translation bounds by D3D12's largest view alone.
+            let typed = std::env::var_os("ORDERTEST_TYPED").is_some();
+            const TYPED: &str = r#"
+cbuffer C : register(b0) { uint offset; uint which; };
+Buffer<float4> srcs[2] : register(t0);
+RWBuffer<float4> dsts[2] : register(u0);
+[numthreads(1, 1, 1)] void probe(uint3 id : SV_DispatchThreadID) { float v = srcs[which].Load(offset).x; dsts[1][0] = float4(v == 0.0 ? 1.0 : 2.0, 3.0, 0.0, 0.0); }
+[numthreads(1, 1, 1)] void put(uint3 id : SV_DispatchThreadID) { dsts[which][offset] = float4(1.0, 2.0, 3.0, 4.0); dsts[1][0] = float4(1.0, 3.0, 0.0, 0.0); }
+"#;
             const NULLS: &str = r#"
 cbuffer C : register(b0) { uint offset; uint which; };
 ByteAddressBuffer srcs[2] : register(t0);
@@ -989,7 +1183,8 @@ RWByteAddressBuffer dsts[2] : register(u0);
             let mut code = None;
             let mut errors = None;
             let entry = if store { s!("put") } else { s!("probe") };
-            if let Err(e) = D3DCompile(NULLS.as_ptr().cast(), NULLS.len(), s!("nulls"), None, None, entry, s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors)) {
+            let source_text = if typed { TYPED } else { NULLS };
+            if let Err(e) = D3DCompile(source_text.as_ptr().cast(), source_text.len(), s!("nulls"), None, None, entry, s!("cs_5_1"), 0, 0, &mut code, Some(&mut errors)) {
                 let text = errors.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned());
                 panic!("the shader did not compile: {e} {text:?}");
             }
@@ -1012,18 +1207,29 @@ RWByteAddressBuffer dsts[2] : register(u0);
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let at = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.GetCPUDescriptorHandleForHeapStart().ptr + n * step };
             let srv = |elements: u32| D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                Format: if typed { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT } else { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS },
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                 Shader4ComponentMapping: 0x1688,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: elements, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: if typed { elements / 4 } else { elements },
+                        StructureByteStride: 0,
+                        Flags: if typed { D3D12_BUFFER_SRV_FLAG_NONE } else { D3D12_BUFFER_SRV_FLAG_RAW },
+                    },
                 },
             };
             let uav = |elements: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                Format: if typed { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT } else { windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS },
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: elements, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW },
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: if typed { elements / 4 } else { elements },
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: if typed { D3D12_BUFFER_UAV_FLAG_NONE } else { D3D12_BUFFER_UAV_FLAG_RAW },
+                    },
                 },
             };
             let source = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
@@ -1052,7 +1258,7 @@ RWByteAddressBuffer dsts[2] : register(u0);
             list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
             list.Dispatch(1, 1, 1);
             list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyBufferRegion(&back, 0, &out, 0, 8);
+            list.CopyBufferRegion(&back, 0, &out, 0, 16);
             list.Close().unwrap();
             gpu.run(&[&list]);
             gpu.idle();
@@ -1061,10 +1267,13 @@ RWByteAddressBuffer dsts[2] : register(u0);
             let read = read.cast::<u32>();
             let (value, marker) = (*read, *read.add(1));
             println!(
-                "{} through {} at byte {offset}: {}",
+                "{}{} through {} at {} {offset}: {}",
+                if typed { "typed: " } else { "" },
                 if store { "a store" } else { "a read" },
                 if (store && which == 1) || (!store && which == 1) { "a null view" } else { "a view of 4096 bytes" },
-                if marker == 0x600D { format!("the program ran to its end (read {value:#x})") } else { "THE PROGRAM DID NOT FINISH".to_owned() },
+                if typed { "element" } else { "byte" },
+                // (typed: the marker is the float 3.0, and the value 1.0 for a zero read, 2.0 for another)
+                if marker == 0x600D || (typed && marker == 3.0f32.to_bits()) { format!("the program ran to its end (read {value:#x})") } else { "THE PROGRAM DID NOT FINISH".to_owned() },
             );
             return;
         }

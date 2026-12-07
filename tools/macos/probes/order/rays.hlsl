@@ -4,7 +4,7 @@
 // arithmetic on missing data makes (10: each thread its own kind, so they share a wave with
 // plain ones). dxc -T cs_6_6 -E rays -Fo rays.dxil rays.hlsl, then
 // ORDERTEST_DXIL=<folder of rays.dxil>.
-cbuffer C : register(b0) { uint slot; uint kind; uint not_a_number; uint infinity; uint below_low; uint below_high; uint mask; uint unused; };
+cbuffer C : register(b0) { uint slot; uint kind; uint not_a_number; uint infinity; uint below_low; uint below_high; uint mask; uint most; };
 RWStructuredBuffer<uint> dst : register(u0);
 RWByteAddressBuffer made : register(u1);
 
@@ -30,7 +30,9 @@ void rays(uint3 id : SV_DispatchThreadID) {
     ray.Direction = float3(0.0, 0.0, 1.0);
     ray.TMin = 0.0;
     ray.TMax = 100.0;
-    uint k = kind == 10 ? id.x % 10 : kind;
+    // (the ray's kind in the low byte, its flags above it)
+    uint flags = kind >> 8;
+    uint k = (kind & 0xFF) == 10 ? id.x % 10 : (kind & 0xFF);
     if (k == 1) ray.Origin = float3(nan, nan, nan);
     if (k == 2) ray.Origin = float3(inf, -inf, inf);
     if (k == 3) ray.Direction = float3(0.0, 0.0, 0.0);
@@ -41,10 +43,26 @@ void rays(uint3 id : SV_DispatchThreadID) {
     if (k == 8) ray.TMax = inf;
     if (k == 9) { ray.TMin = nan; ray.TMax = nan; }
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    q.TraceRayInline(scene, flags, 0xFF, ray);
+    // A title's loop goes on for as long as the query has a candidate, and commits none of
+    // them here: how many passes that is (`most` ends it), for the longest ray and for how many
+    // rays `most` was what ended it.
+    // (`mask` above its low byte, for this program: the candidate the loop commits, counted
+    // from 1, 0 for none; and bit 24, whether it ends the query after its commit, as the
+    // title's shadow programs do.)
+    uint commit_at = (mask >> 8) & 0xFFFF;
+    bool then_abort = ((mask >> 24) & 1u) != 0u;
     uint steps = 0;
-    while (q.Proceed() && steps < 8) steps++;
+    while (steps < most && q.Proceed()) {
+        steps++;
+        if (commit_at != 0u && steps == commit_at && q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            q.CommitNonOpaqueTriangleHit();
+            if (then_abort) q.Abort();
+        }
+    }
     uint hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? 1u : 0u;
     uint was;
     InterlockedAdd(dst[hit], 1u, was);
+    InterlockedMax(dst[2], steps);
+    if (steps >= most) InterlockedAdd(dst[3], 1u, was);
 }
