@@ -326,7 +326,7 @@ Every replacement that traces has a miss-only variant (4.19), and `LARP_RT_MISS`
 | the reflections' six (`RaytraceVBuffer_*`) | none in 150 s |
 | the screen probes' eight | none in 150 s |
 | the gathers' eight | none in 150 s |
-| the seven others (collisions, `PPR_Raytrace`, ...) | none in 150 s |
+| the six others (collisions, `PPR_Raytrace`, ...) | none in 150 s |
 | the shadows' 36 | two page faults and two hangs in 95 s, then ignored |
 | of those, the local lights' seven (`TraceShadowRays_*`) | none in 150 s |
 | the sun's twenty (`RTShadowTrace32*`) | one page fault, 172 s in |
@@ -336,10 +336,11 @@ Every replacement that traces has a miss-only variant (4.19), and `LARP_RT_MISS`
 | those two, the cache's two and `LaserLightShadowRaytracing` (`32ed072b9f845048`) | a hang 47 s in, then no frame |
 | all but `RaytraceShadows_*` | three hangs, 157 to 298 s in (a second run stood still 41 s in with no error of the card's) |
 | all but `RaytraceShadows_*` and `LaserLightShadowRaytracing` | no hang; three page faults 219 s in, then ignored (23.5 fps over the run) |
+| all but those three and the sun's twenty | nothing for 320 s, then a hang and no frame after it |
 
-So the hangs of play come with `LaserLightShadowRaytracing`, one group of 32 closest-hit rays a frame: it had real queries in every run that hung in play (four) and in none that did not (seventeen, the last of them with the queries of every program but it and `RaytraceShadows_*` real). The page faults of play come with `RaytraceShadows_*`, the title's shadow rays for the screen, within a minute or two, and more rarely with something else: both runs that faulted in play without it had the sun's shadow rays real. Building the structures faults nothing.
+So most hangs of play come with `LaserLightShadowRaytracing`, one group of 32 closest-hit rays a frame: it had real queries in each of the four runs that hung within five minutes, and in none of the seventeen that did not; the one hang without it came 320 s into the last run of the table. The page faults of play come with `RaytraceShadows_*`, the title's shadow rays for the screen, within a minute or two, and more rarely with something else: both runs that faulted in play without it had the sun's shadow rays real. Building the structures faults nothing.
 
-With those three programs' rays missing, a run has the title's own light at 23.5 fps (the deck in a low sun with the palms' shadows on its boards and the room in the glass door) for some minutes, which is not yet a way to play: `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=0873f80dd84a3c5c,51ada146938b49a2,32ed072b9f845048`.
+With those three programs' rays missing, a run has the title's own light at 23.5 fps (the deck in a low sun with the palms' shadows on its boards and the room in the glass door) for three to five minutes, which is not yet a way to play: `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=0873f80dd84a3c5c,51ada146938b49a2,32ed072b9f845048`. The world's start is as it was (7.2): of this day's 33 starts with host ray tracing that reached the world, 13 had an error of the card's in its first half minute.
 
 **The page faults are not the rays'.** `RaytraceShadows_Mixed` alone, changed step by step (`shaders/replace/0873f80dd84a3c5c.compute.hlsl`, the changes not kept): with its first query's instance mask 0, a page fault 143 s in; with all three masks 0, so that no ray enters an instance, 194 s in; with no query at all and the code behind each query fed from the ray's values, so that what computes them stays (a hit where they hold no number), four page faults 101 s in and, in a second run, one 300 s in; the program as it is with every submission waited for (`LARP_GPU_TIMING=1`), 400 s in. Its miss-only variant never faulted: there nothing is stored on a miss, and the compiler drops every load with the stores. So it is one of the program's own loads, which run only when its rays are real: of its ray list (a typed buffer at an index made of the group's number), of two textures at the pixel a list entry names, of constants through the heap view. Which one is not found: a run tells in two to seven minutes, and not every time.
 
