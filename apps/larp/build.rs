@@ -116,6 +116,8 @@ fn compile(
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    // (A generated source, [`miss_source`], lies in a folder of its own beside copies of the
+    // includes: dxc reads an include from the folder of the file that names it.)
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -131,6 +133,40 @@ fn compile(
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// The include whose stand-in takes a `RayQuery`'s place in a miss-only variant.
+const MISS_INCLUDE: &str = "miss_query.hlsli";
+
+/// The miss-only form of a replacement's source (or of an include): every `RayQuery<...>` is
+/// the stand-in of `miss_query.hlsli`, whose walk has no candidate and commits nothing, and
+/// the counters' adds are left out, so that the program reads no structure and runs on a host
+/// without ray tracing (`LARP_RT_MISS`, `crates/larp-gpu/src/shader_replace.rs`). `None` for a
+/// source that names no ray query.
+fn miss_source(source: &str) -> Option<String> {
+    const QUERY: &str = "RayQuery<";
+    if !source.contains(QUERY) {
+        return None;
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(at) = rest.find(QUERY) {
+        let end = rest[at..].find('>')? + at + 1;
+        out.push_str(&rest[..at]);
+        out.push_str("LarpMissQuery");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    // The counters (`rt_counts`, u252) are host ray tracing's: nothing counts where nothing is traced.
+    Some(out.replace("rt_counts.InterlockedAdd(RT_COUNTS_AT + 4u * i, n, was);", "was = 0u;"))
+}
+
+/// Writes `text` to `path` unless the file holds it already (so its time says when it changed).
+fn write_if_changed(path: &Path, text: &str) {
+    if std::fs::read_to_string(path).is_ok_and(|had| had == text) {
+        return;
+    }
+    std::fs::write(path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
@@ -165,7 +201,24 @@ fn replacements() {
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(PathBuf, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    // The miss-only variants' sources: generated beside copies of the includes, a ray query in
+    // an include replaced there as well.
+    let miss_sources = out.join("miss-src");
+    std::fs::create_dir_all(&miss_sources).unwrap_or_else(|e| panic!("{}: {e}", miss_sources.display()));
+    let mut includes_with_queries: Vec<String> = Vec::new();
+    for path in &files {
+        if path.extension().is_some_and(|e| e == "hlsli")
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let miss = miss_source(&text);
+            if miss.is_some() {
+                includes_with_queries.push(name.to_owned());
+            }
+            write_if_changed(&miss_sources.join(name), miss.as_deref().unwrap_or(&text));
+        }
+    }
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -208,7 +261,26 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.clone(), to, profile, heap_size, opt_flag));
+        }
+        // Its miss-only variant, if it or an include of its traces rays.
+        let includes_one = includes_with_queries.iter().any(|i| source.contains(&format!("#include \"{i}\"")));
+        let miss = miss_source(&source).or_else(|| includes_one.then(|| source.clone()));
+        if let Some(miss) = miss {
+            let generated = miss_sources.join(format!("{name}.hlsl"));
+            write_if_changed(&generated, &format!("#include \"{MISS_INCLUDE}\"\n{miss}"));
+            let from = modified(&generated);
+            let variants = [(out.join("miss"), uses_layout.then_some(1_000_000u32))]
+                .into_iter()
+                .chain(uses_layout.then(|| (out.join("miss").join("heap-2097152"), Some(2_097_152))));
+            for (dir, heap_size) in variants {
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                let to = dir.join(format!("{name}.dxil"));
+                if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                    continue;
+                }
+                jobs.push((generated.clone(), to, profile, heap_size, "-O3"));
+            }
         }
     }
     if !jobs.is_empty() {
@@ -224,7 +296,7 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(ref from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
                             break;
                         };
                         if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {

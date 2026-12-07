@@ -3321,7 +3321,9 @@ impl State {
             if plan.memory || plan.structures {
                 crate::bvh::walker_bound(&stage.shader.hash);
             }
-            if stage.walks_listed {
+            // (Not where every ray misses: its code is then the miss-only variant, which has no
+            // walk and no query.)
+            if stage.walks_listed && !crate::shader_replace::rays_miss() {
                 crate::rt::walks_bound(&stage.shader.hash);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is

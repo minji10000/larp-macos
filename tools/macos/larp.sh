@@ -71,6 +71,13 @@ if [ "${1:-}" = run ]; then
     # layer's stands in for the title's traced light (docs/macos.md, 4.17;
     # LARP_AMBIENT=0 for none: interiors are then nearly black).
     export D3DM_SUPPORT_DXR="${D3DM_SUPPORT_DXR:-0}"
+    # Without host ray tracing the title's reflection rays are answered as
+    # misses in the layer's own programs (LARP_RT_MISS, docs/macos.md 4.19):
+    # dropped, they left water seen from above black. LARP_RT_MISS=0 drops
+    # them as before.
+    if [ "$D3DM_SUPPORT_DXR" = 0 ]; then
+        export LARP_RT_MISS="${LARP_RT_MISS:-1}"
+    fi
     # The game pads, as Wine's HID bus is to take them (`env.sh`).
     larp_pads >&2
     # Metal compiles on every core while the layer makes its pipelines

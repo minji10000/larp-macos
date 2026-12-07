@@ -190,6 +190,16 @@ Which dispatch: the layer can wait behind the dispatches of chosen programs of a
 
 So on a Mac host what follows a dispatch of a program whose name begins with `ClearHistogram` waits for it (`pipeline.rs`, `WAITED_FOR`): one barrier a frame, and the open-water scene runs at 30 fps as before. That is one pair that was seen to break, not the console's order: other pairs of dispatches may overlap unseen (7.5).
 
+### 4.19 The reflections' rays miss, in the layer's own programs
+
+Without host ray tracing the dispatches of the programs that trace rays are dropped (`rt::structure`). What the title does for a ray that hits nothing is then not done either: its program that shades misses gets no rays. Water seen from above showed it: far off, where the title finds the reflection in the picture itself, it was drawn; near the camera, where the reflected ray leaves the picture, it was black, from the boat to a ragged line half way up the lagoon.
+
+Two ways to let the rays run and miss did not hold. Host ray tracing with nothing built (`D3DM_SUPPORT_DXR=1`, every query against an empty top level) faulted the GPU in the world's first frames, two page faults and four hangs before the picture stood still: so the faults of 7.1 need none of the title's structures. And all 59 replacements that trace, each as a variant with no ray query (below), drew the water right but brought some thirteen page faults and five hangs in five minutes, which the queue survived, and then the title broke on a read of its own (0xc0000005, seven minutes in).
+
+What holds: the six programs that trace the reflections (`RaytraceVBuffer_*`) alone as such variants. `apps/larp/build.rs` builds, for every replacement that names a `RayQuery`, a second container from the same source in which the query is a stand-in whose walk has no candidate and commits nothing (`shaders/replace/miss_query.hlsli`) and the counters' adds are left out: `target/shader-replace/miss/`. The compiler then drops everything behind a hit, and the container binds no structure, no instance array, no copy of positions and no counter, so it runs on a host with no ray tracing. With `LARP_RT_MISS=1`, which `larp.sh` sets where host ray tracing is off, the layer takes those six from there (`shader_replace::REFLECTION_TRACES`); `all` takes every variant, a list of hashes those.
+
+In the boat scene the water is then drawn to the camera, with the sky in it and the boat's wake, and one run of five and a half minutes there had no GPU error. Nothing is ever hit: water and glass reflect the sky and nothing else, which indoors is what the ambient light's hold on reflections (4.17) is for.
+
 ## 5. Switches
 
 | Variable | Default | |

@@ -166,6 +166,100 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// The same program with every ray a miss (`miss/`, [`rays_miss`]): no
+    /// ray query, so no structure views.
+    miss: Option<Box<File>>,
+}
+
+/// `LARP_RT_MISS`: a replacement that traces rays is its miss-only
+/// variant (`miss/` in the folder, built from the same source with a
+/// stand-in for `RayQuery` whose walk has no candidate and commits nothing:
+/// `apps/larp/build.rs`, `shaders/replace/miss_query.hlsli`). For a host
+/// with no ray tracing to run the title's ray passes on.
+///
+/// Without host ray tracing the dispatches of the programs that trace are
+/// dropped (`crate::rt::structure`), and what the title does for a ray that
+/// hits nothing is not done either: the program that shades misses gets no
+/// rays, and water seen from above, whose reflection rays leave the picture,
+/// is black. With the variants those programs run, find a miss for every
+/// ray, and the title's own handling of one fills in (the sky).
+///
+/// shortcut: nothing is ever hit: no reflection of anything but the sky. Not
+/// while host ray tracing runs.
+///
+/// `1`: the programs of [`REFLECTION_TRACES`], the ones whose misses the
+/// picture was seen to need. `all`: every replacement that has a variant
+/// (the screen probes' rays, the shadows', the particles' collisions as
+/// well: not looked at one by one). A list of 16-digit hashes: those.
+pub fn rays_miss() -> bool {
+    !matches!(miss_set(), MissSet::None)
+}
+
+/// The title's programs that trace the reflections' rays into the V-buffer
+/// its per-material shading reads (`RaytraceVBuffer_*`, build 1.0.2.1): the
+/// rays of water and of glossy surfaces that leave the picture.
+const REFLECTION_TRACES: [&str; 6] = [
+    "0fa0a1fcb90a8d21", // RaytraceVBuffer_ShaderBinning
+    "381ef16494cc782d", // RaytraceVBuffer_ShaderBinning_WithFar
+    "08e50a381bf0a55d", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    "8e5d070d8d4793ea", // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    "41d9434155880e8a", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    "6d7fe7745ab9c6d8", // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+];
+
+/// Which replacements are their miss-only variants (`LARP_RT_MISS`).
+#[derive(Debug, PartialEq)]
+enum MissSet {
+    None,
+    Reflections,
+    All,
+    These(Vec<String>),
+}
+
+/// What `LARP_RT_MISS`'s value names.
+fn miss_set_of(value: &str) -> MissSet {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => MissSet::None,
+        "1" | "on" | "reflections" => MissSet::Reflections,
+        "all" => MissSet::All,
+        list => MissSet::These(
+            list.split(',')
+                .map(str::trim)
+                .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(str::to_owned)
+                .collect(),
+        ),
+    }
+}
+
+fn miss_set() -> &'static MissSet {
+    static SET: OnceLock<MissSet> = OnceLock::new();
+    SET.get_or_init(|| {
+        let set = miss_set_of(&std::env::var("LARP_RT_MISS").unwrap_or_default());
+        match &set {
+            MissSet::None => {}
+            MissSet::Reflections => tracing::info!(
+                "shader replacements: the reflections' rays all miss (LARP_RT_MISS): the programs that trace them are \
+                 their miss-only variants, which need no host ray tracing"
+            ),
+            MissSet::All => tracing::info!(
+                "shader replacements: every ray of the title's misses (LARP_RT_MISS=all): each replacement that traces \
+                 is its miss-only variant"
+            ),
+            MissSet::These(hashes) => tracing::info!(?hashes, "shader replacements: these programs' rays all miss (LARP_RT_MISS)"),
+        }
+        set
+    })
+}
+
+/// Whether program `hash` is its miss-only variant where it has one.
+fn misses(hash: &str) -> bool {
+    match miss_set() {
+        MissSet::None => false,
+        MissSet::Reflections => REFLECTION_TRACES.contains(&hash),
+        MissSet::All => true,
+        MissSet::These(hashes) => hashes.iter().any(|h| h == hash),
+    }
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -273,7 +367,12 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(pick_heap_variant)
+    let base = entry(hash, stage)?;
+    let base = match base.miss.as_deref() {
+        Some(miss) if misses(hash) => miss,
+        _ => base,
+    };
+    pick_heap_variant(base)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -510,6 +609,21 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     Ok(files)
 }
 
+/// The miss-only variant of `base` at `path` ([`rays_miss`]): the base's
+/// interface and no structure views. Refused if it still binds a structure:
+/// then it is not what the build makes.
+fn load_miss(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
+    let mut variant = load_variant(path, base, label, refused)?;
+    if variant.bindings.iter().any(|b| b.structure) {
+        *refused += 1;
+        tracing::warn!(file = %path.display(), "{label} shader replacement refused: it binds a ray-tracing structure");
+        return None;
+    }
+    variant.views.clear();
+    variant.heap = false;
+    Some(variant)
+}
+
 fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Option<File> {
     if !path.is_file() {
         return None;
@@ -561,6 +675,11 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        if let Some(mut miss) = load_miss(&dir.join("miss").join(&fname), file, "miss-only", refused) {
+            miss.wide =
+                load_miss(&dir.join("miss").join("heap-2097152").join(&fname), file, "miss-only wide", refused).map(Box::new);
+            file.miss = Some(Box::new(miss));
         }
     }
 }
@@ -775,6 +894,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        miss: None,
     };
     Ok(((hash, stage), file))
 }
@@ -991,6 +1111,11 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
+    // Where its rays all miss, a program that traces is its miss-only variant.
+    let base = match base.miss.as_deref() {
+        Some(miss) if misses(hash) => miss,
+        _ => base,
+    };
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -1279,6 +1404,27 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
+    /// `LARP_RT_MISS`: nothing, the reflections' traces, every replacement
+    /// with a variant, or the programs named.
+    #[test]
+    fn the_miss_switch_names_a_set_of_programs() {
+        use super::{MissSet, REFLECTION_TRACES, miss_set_of};
+        for off in ["", " ", "0", "off", "OFF"] {
+            assert_eq!(miss_set_of(off), MissSet::None, "{off:?}");
+        }
+        for on in ["1", "on", "Reflections"] {
+            assert_eq!(miss_set_of(on), MissSet::Reflections, "{on:?}");
+        }
+        assert_eq!(miss_set_of("ALL"), MissSet::All);
+        assert_eq!(
+            miss_set_of("6d7fe7745ab9c6d8, f22a76fcb967ee59,nothex,123"),
+            MissSet::These(vec!["6d7fe7745ab9c6d8".to_owned(), "f22a76fcb967ee59".to_owned()])
+        );
+        for hash in REFLECTION_TRACES {
+            assert!(hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')), "{hash}");
+        }
+    }
+
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
     #[test]
