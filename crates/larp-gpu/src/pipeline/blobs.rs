@@ -265,9 +265,15 @@ fn vkd3d_host() -> Option<&'static str> {
         };
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
+            // SAFETY: plain reads of the blob's place and size.
+            let (at, len) = unsafe { (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            // A host may hand out a blob of no bytes at no address (Apple's
+            // D3DMetal does): no header, and no slice to make of it.
+            if at.is_null() {
+                return None;
+            }
             // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            let bytes = unsafe { std::slice::from_raw_parts(at, len) };
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
