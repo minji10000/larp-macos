@@ -39,7 +39,7 @@ The same and the rest (ray tracing on, stopping a run, reading its log, the faul
 
 Results on the Mac above:
 
-- **Tests:** 458 passed, 0 failed, 22 ignored; the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) pass too.
+- **Tests:** 984 passed, 0 failed, 47 ignored (2026-12-07, on upstream ec5e99e); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
 - **Smoke:** the stand-in title is loaded, patched, bound and run to its end.
 
 ## 3. What the host offers
@@ -49,6 +49,8 @@ D3DMetal 4.0 beta 3 on the M4 Max, as a D3D12 device: feature level 12_2, shader
 The adapter calls itself "AMD Compatibility Mode" with AMD's vendor id. The layer does not take it for an AMD card on a Mac (the `amdxc64` workaround is for AMD's driver), and the start-up advisor (NVIDIA shader heap, memory profile) is skipped there.
 
 D3DMetal's own switches, for experiments: `D3DM_SUPPORT_DXR=0` (no ray tracing: the title's picture is then nearly black, its lighting comes from it, which is what the ambient light of 4.17 stands in for), `D3DM_BOUNDS_CHECK`, `D3DM_VENDOR_ID`, `D3DM_ENABLE_METALFX`, `D3DM_MTL4` (`0`: Metal 3 in place of Metal 4; the one title run with it stood still in the world), `D3DM_MAX_FPS`, and `MTL_HUD_ENABLED=1` for Metal's frame-time overlay.
+
+A pipeline's cached blob has no bytes here (`GetCachedBlob` succeeds with a null pointer and a size of 0), so the layer keeps no pipeline blobs on a Mac and its warm manifest passes nothing over; what makes a second start fast is Metal's own cache. In the hardware tests of `LARP_HOST_FLOAT`'s forms the GPU takes the other zero than the baseline for `max` and `min` of +0 and -0, as WARP may (the forms are not used here).
 
 D3DMetal 4 drives the GPU through Metal 4 (`MTL4CommandQueue`). It answers D3D12 timestamp queries with zeros, so the layer's own sums of the card's time (`LARP_CARD_TIMES`) say nothing here; section 6.3 has what does.
 
