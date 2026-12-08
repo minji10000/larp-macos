@@ -112,6 +112,22 @@ if [ "${1:-}" = run ]; then
         export LARP_SET_BY_LAUNCHER="D3DM_SUPPORT_DXR"
     fi
     export D3DM_SUPPORT_DXR
+    # Whether this Wine's loader has a code signature: the title's GPU page
+    # faults came only without one (docs/macos.md, "A signed loader").
+    loader_signed=0
+    if [ -x /usr/bin/codesign ] && /usr/bin/codesign -dv "$(dirname "$WINE")/../lib/wine/x86_64-unix/wine" > /dev/null 2>&1; then
+        loader_signed=1
+    fi
+    # With host ray tracing the layer answers three programs' rays as
+    # misses where LARP_RT_MISS is not set: the two that brought the page
+    # faults and the one that hung the card. Without those rays the screen's
+    # shadows show in blocks, and on a signed loader the faults do not come:
+    # there every ray is traced. It is the launcher's own choice, named as
+    # such, so the menu's rows for the families still go before it.
+    if [ "$D3DM_SUPPORT_DXR" = 1 ] && [ -z "${LARP_RT_MISS+set}" ] && [ "$loader_signed" = 1 ]; then
+        export LARP_RT_MISS=0
+        export LARP_SET_BY_LAUNCHER="${LARP_SET_BY_LAUNCHER:+$LARP_SET_BY_LAUNCHER }LARP_RT_MISS"
+    fi
     # Which of the title's rays are answered as misses in the layer's own
     # programs is the layer's to say where LARP_RT_MISS is not set
     # (docs/macos.md 4.19): the reflections' without host ray tracing, the
@@ -125,9 +141,7 @@ if [ "${1:-}" = run ]; then
     # DLSS and DLSS frame generation answered by MetalFX, where this Wine
     # has Apple's NGX core (`env.sh`).
     larp_metalfx "$(dirname "$larp")"
-    # A loader with no code signature: the title's GPU page faults came
-    # only with one (docs/macos.md, "A signed loader").
-    if [ -x /usr/bin/codesign ] && ! /usr/bin/codesign -dv "$(dirname "$WINE")/../lib/wine/x86_64-unix/wine" > /dev/null 2>&1; then
+    if [ "$loader_signed" = 0 ]; then
         echo "note: this Wine's loader has no code signature: GPU page faults were seen only so; tools/macos/own-wine.sh makes a signed copy" >&2
     fi
     # The game pads, as Wine's HID bus is to take them (`env.sh`).

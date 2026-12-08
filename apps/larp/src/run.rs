@@ -373,6 +373,31 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
     }
 }
 
+/// Whether `var` is one of the variables the launcher set of its own accord
+/// (`LARP_SET_BY_LAUNCHER`, names with blanks between them; `tools/macos/larp.sh`
+/// sets it): such a variable is not fixed by the user, and what the settings
+/// menu keeps goes before it.
+fn named_by_launcher(named: Option<&str>, var: &str) -> bool {
+    named.is_some_and(|named| named.split_whitespace().any(|name| name == var))
+}
+
+#[cfg(test)]
+mod named_by_launcher_tests {
+    use super::named_by_launcher;
+
+    #[test]
+    fn the_launcher_names_its_own_variables_with_blanks_between() {
+        assert!(!named_by_launcher(None, "LARP_RT_MISS"));
+        assert!(!named_by_launcher(Some(""), "LARP_RT_MISS"));
+        assert!(named_by_launcher(Some("D3DM_SUPPORT_DXR"), "D3DM_SUPPORT_DXR"));
+        assert!(!named_by_launcher(Some("D3DM_SUPPORT_DXR"), "LARP_RT_MISS"));
+        assert!(named_by_launcher(Some("D3DM_SUPPORT_DXR LARP_RT_MISS"), "LARP_RT_MISS"));
+        assert!(named_by_launcher(Some(" LARP_RT_MISS  "), "LARP_RT_MISS"));
+        // A name is a whole word.
+        assert!(!named_by_launcher(Some("LARP_RT_MISSING"), "LARP_RT_MISS"));
+    }
+}
+
 #[cfg(test)]
 mod pipeline_residency_tests {
     use super::keep_graphics_pipelines;
@@ -979,11 +1004,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     // the launcher set of its own accord, from the menu's file or as its
     // default, is the menu's to change, not fixed by the user
     // (`tools/macos/larp.sh` names those variables).
-    if let Ok(named) = std::env::var("LARP_SET_BY_LAUNCHER") {
-        for var in ["D3DM_SUPPORT_DXR"] {
-            if named.split_whitespace().any(|n| n == var) {
-                larp_hle::settings::set_by_menu(var);
-            }
+    let by_launcher = std::env::var("LARP_SET_BY_LAUNCHER").ok();
+    for var in ["D3DM_SUPPORT_DXR", "LARP_RT_MISS"] {
+        if named_by_launcher(by_launcher.as_deref(), var) {
+            larp_hle::settings::set_by_menu(var);
         }
     }
     // Its rows that change at once are also kept: as kept, from the start.
@@ -994,7 +1018,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             larp_gpu::ambient_from_menu(&kept);
             println!("settings       menu: mac_ambient={kept}");
         }
-        if std::env::var_os("LARP_RT_MISS").is_none() && larp_gpu::shader_replace::rays_switch_live() {
+        // (A value the launcher chose is no more the user's than none: the kept rows go before it.)
+        let free = std::env::var_os("LARP_RT_MISS").is_none() || named_by_launcher(by_launcher.as_deref(), "LARP_RT_MISS");
+        if free && larp_gpu::shader_replace::rays_switch_live() {
             for (family, _) in larp_gpu::shader_replace::TRACE_FAMILIES {
                 let key = format!("mac_rays_{family}");
                 if let Some(kept) = value(&key)

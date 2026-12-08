@@ -29,14 +29,15 @@ The first start after a pull that changed the shader translator translates and c
 
 ## 2. Host ray tracing (experimental)
 
-With host ray tracing the title's own lighting, shadows and reflections are drawn, and the GPU faults after some minutes ([macos.md, 7.1](macos.md#71-host-ray-tracing-faults-the-gpu)). None of these is a way to play yet.
+With host ray tracing the title's own lighting, shadows and reflections are drawn. On a Wine whose loader has no code signature the GPU then faults after some minutes ([macos.md, 7.1](macos.md#71-host-ray-tracing-faults-the-gpu)); on a signed one (`tools/macos/own-wine.sh`, [4.23](macos.md#423-a-signed-loader-and-what-its-absence-costs)) no fault has been seen, and that is how to play with it.
 
 Without a command line: `F10` in the game, tab **Mac**, the second one. The tab is in the menu's new look, which on a Mac is what the menu opens in; if you see the classic panel instead (tabs Picture, Controls, Untested), `M` switches, or the row "Menu style" at the end of its Picture page. "Host ray tracing" there is kept for the next start; with it on, the same tab has a row for each family of rays (reflections, light probes, sun shadows, ...) that switches the family between traced and miss at once, with no restart ([macos.md, 4.20](macos.md#420-rays-switched-while-the-title-runs-and-the-menus-mac-tab)). A variable given on the command line goes first, and its row then shows as fixed.
 
 | Command | What it does |
 |---|---|
-| `D3DM_SUPPORT_DXR=1 tools/macos/larp.sh run "$TITLE" --execute --console series-x` | **The best so far.** Ray tracing on, with the three programs that break the card most answered as misses (the two screen shadow traces and the laser lights' shadow trace: `LARP_RT_MISS=faulting`, which is what unset means with ray tracing). The title's own light at about 23 fps for three to five minutes, then page faults or a hang. |
-| `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=0 tools/macos/larp.sh run ...` | Ray tracing on for every trace program. The picture is right; the card faults within minutes, in some runs within the first one. |
+| `D3DM_SUPPORT_DXR=1 tools/macos/larp.sh run "$TITLE" --execute --console series-x` | **The best so far.** Ray tracing on. With a signed loader every ray is traced, and no fault has been seen. With an unsigned one the three programs that break the card most are answered as misses (the two screen shadow traces and the laser lights' shadow trace: `LARP_RT_MISS=faulting`), which leaves blocks in large shadows, and the title's own light lasts three to five minutes, then page faults or a hang. |
+| `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=0 tools/macos/larp.sh run ...` | Ray tracing on for every trace program, whatever the loader (on a signed one the row above gives the same). The picture is right; with an unsigned loader the card faults within minutes, in some runs within the first one. |
+| `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=faulting tools/macos/larp.sh run ...` | The three programs answered as misses on a signed loader too: a fifth to a half of a frame a second more where it was measured, and the blocks in large shadows. |
 | `D3DM_SUPPORT_DXR=1 LARP_RT_MISS=all tools/macos/larp.sh run ...` | Ray tracing on, the structures are built, and every one of the 64 trace programs is answered as a miss. For telling a fault of the structures from a fault of the queries. |
 | `LARP_AMBIENT=0 tools/macos/larp.sh run ...` | The normal start without the ambient stand-in: what the sun does not reach is nearly black. For seeing what the stand-in adds. |
 | `LARP_RT_MISS=0 tools/macos/larp.sh run ...` | The normal start with the reflection traces dropped instead of answered as misses (water seen from above is then black). |
