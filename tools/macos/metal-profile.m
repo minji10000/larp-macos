@@ -38,7 +38,9 @@
 //
 // Compute pipelines are numbered as they are first set (`P12`); the table at the report's end
 // gives each one's threads per group and how many groups its dispatches asked for, which is
-// what tells which of the layer's programs it is.
+// what tells which of the layer's programs it is. With LARP_NAME_THREADS=1 it also gives the
+// name of the thread that asked for the pipeline, which the layer then names after the
+// title's program (`[compute <hash>]`).
 //
 // LARP_METAL_PROFILE=<file>: the report, written again every two seconds: the sums since the
 // start, or since the last time a file `<file>.reset` was made (it is taken away when seen).
@@ -225,6 +227,41 @@ WORK(mipmaps, 8)
 WORK(dispatch_threads, 0)
 WORK(dispatch_threads_indirect, 0)
 
+// A compute pipeline is named as it is made, after the thread that asks for it: with
+// LARP_NAME_THREADS=1 the layer names that thread after the title's program
+// (`[compute <hash>]`), and D3DMetal compiles on the thread that calls it.
+static NSMapTable *made_names;
+static IMP was_c4, was_c4_linked, was_c3, was_fn;
+static void made_one(id pipeline) {
+    if (!pipeline) return;
+    char thread[64] = "";
+    pthread_getname_np(pthread_self(), thread, sizeof thread);
+    if (!*thread) return;
+    os_unfair_lock_lock(&lock);
+    [made_names setObject:@(thread) forKey:pipeline];
+    os_unfair_lock_unlock(&lock);
+}
+static id my_c4(id compiler, SEL sel, id d, id task, NSError **error) {
+    id p = ((id (*)(id, SEL, id, id, NSError **))was_c4)(compiler, sel, d, task, error);
+    made_one(p);
+    return p;
+}
+static id my_c4_linked(id compiler, SEL sel, id d, id linking, id task, NSError **error) {
+    id p = ((id (*)(id, SEL, id, id, id, NSError **))was_c4_linked)(compiler, sel, d, linking, task, error);
+    made_one(p);
+    return p;
+}
+static id my_c3(id device, SEL sel, id d, NSUInteger options, id *reflection, NSError **error) {
+    id p = ((id (*)(id, SEL, id, NSUInteger, id *, NSError **))was_c3)(device, sel, d, options, reflection, error);
+    made_one(p);
+    return p;
+}
+static id my_fn(id device, SEL sel, id function, NSError **error) {
+    id p = ((id (*)(id, SEL, id, NSError **))was_fn)(device, sel, function, error);
+    made_one(p);
+    return p;
+}
+
 static void my_set_pipeline(id encoder, SEL sel, id<MTLComputePipelineState> state) {
     LPEncoder *e = objc_getAssociatedObject(encoder, &encoder_key);
     if (e && state) {
@@ -235,7 +272,7 @@ static void my_set_pipeline(id encoder, SEL sel, id<MTLComputePipelineState> sta
             p = [LPPipeline new];
             p->number = (unsigned)pipelines.count + 1;
             p->key = [NSString stringWithFormat:@"compute  P%u", p->number];
-            p->label = [state.label copy];
+            p->label = [[made_names objectForKey:state] copy] ?: [state.label copy];
             pipelines[at] = p;
         }
         os_unfair_lock_unlock(&lock);
@@ -674,6 +711,18 @@ static void *begin(void *unused) {
         hook(buffer_class, @selector(renderCommandEncoderWithDescriptor:options:), (IMP)my_render_options, &was_render_options);
         hook(queue_class, @selector(commit:count:options:), (IMP)my_commit_options, &was_commit_options);
         hook(queue_class, @selector(commit:count:), (IMP)my_commit, &was_commit);
+        made_names = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                                           valueOptions:NSPointerFunctionsStrongMemory];
+        Class device_class = object_getClass(device);
+        hook(device_class, @selector(newComputePipelineStateWithDescriptor:options:reflection:error:), (IMP)my_c3, &was_c3);
+        hook(device_class, @selector(newComputePipelineStateWithFunction:error:), (IMP)my_fn, &was_fn);
+        id<MTL4Compiler> compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:NULL];
+        if (compiler) {
+            Class compiler_class = object_getClass(compiler);
+            hook(compiler_class, @selector(newComputePipelineStateWithDescriptor:compilerTaskOptions:error:), (IMP)my_c4, &was_c4);
+            hook(compiler_class, @selector(newComputePipelineStateWithDescriptor:dynamicLinkingDescriptor:compilerTaskOptions:error:),
+                 (IMP)my_c4_linked, &was_c4_linked);
+        }
         fprintf(stderr,
                 "metal-profile: %s, %s commits %s; %d timestamps of %.3f ns in turn; the report goes to %s\n",
                 device.name.UTF8String, class_getName(queue_class), class_getName(buffer_class), ENTRIES, tick_ns,
