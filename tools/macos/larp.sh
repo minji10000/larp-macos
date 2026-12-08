@@ -125,6 +125,11 @@ if [ "${1:-}" = run ]; then
     # DLSS and DLSS frame generation answered by MetalFX, where this Wine
     # has Apple's NGX core (`env.sh`).
     larp_metalfx "$(dirname "$larp")"
+    # A loader with no code signature: the title's GPU page faults came
+    # only with one (docs/macos.md, "A signed loader").
+    if [ -x /usr/bin/codesign ] && ! /usr/bin/codesign -dv "$(dirname "$WINE")/../lib/wine/x86_64-unix/wine" > /dev/null 2>&1; then
+        echo "note: this Wine's loader has no code signature: GPU page faults were seen only so; tools/macos/own-wine.sh makes a signed copy" >&2
+    fi
     # The game pads, as Wine's HID bus is to take them (`env.sh`).
     larp_pads >&2
     # Metal compiles on every core while the layer makes its pipelines
