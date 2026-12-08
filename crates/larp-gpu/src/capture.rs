@@ -1,7 +1,7 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `LARP_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. The target dumps, the operations, cells and bytes are in builds
+//! size (`LARP_CAPTURE_FULL=1`: whole). The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
 //! `LARP_DUMP_TARGETS` on, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
@@ -256,21 +256,28 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as `<name>.png`
-/// (`frame-<n>` for a frame of the title's), at half size. The rows
-/// are taken here; the picture is compressed and written by a thread of
-/// its own (on the submitting thread that was 18% of its time with every
-/// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+/// Whether pictures are saved whole (`LARP_CAPTURE_FULL`): every pixel,
+/// in place of every other one of every other row. For judging what an
+/// upscaler made of a part of the picture (a face is some 200 pixels wide
+/// at 3840x2160 and half of that says little about its detail); four times
+/// the bytes to compress and to keep.
+fn full() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_FULL"))
+}
+
+/// A PNG's rows of 8-bit RGB from 8-bit RGBA or BGRA rows `pitch` bytes
+/// apart: every `step`th pixel of every `step`th row (1 the picture whole,
+/// 2 at half size), each row behind its filter byte 0. With the size.
+fn rgb_rows(width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], step: u32) -> (u32, u32, Vec<u8>) {
+    let (w, h) = ((width / step).max(1), (height / step).max(1));
+    let step = step as usize;
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -278,6 +285,17 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
+    (w, h, raw)
+}
+
+/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as `<name>.png`
+/// (`frame-<n>` for a frame of the title's), at half size, or whole with
+/// [`full`]. The rows are taken here; the picture is compressed and written
+/// by a thread of its own (on the submitting thread that was 18% of its
+/// time with every 8th frame saved: a run's profile).
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    let Some(folder) = folder() else { return };
+    let (w, h, raw) = rgb_rows(width, height, pitch, bgra, rows, if full() { 1 } else { 2 });
     let path = folder.join(format!("{name}.png"));
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -443,6 +461,48 @@ fn ours_step(left: u32, asked: bool) -> (Option<u32>, u32) {
         (0, false) => (None, 0),
         (0, true) => (Some(0), OURS - 1),
         (left, _) => (Some(OURS - left), left - 1),
+    }
+}
+
+#[cfg(test)]
+mod rgb_rows_tests {
+    use super::rgb_rows;
+
+    /// A picture 4 wide and 2 high, rows 20 bytes apart (4 bytes of
+    /// padding), its pixel (x, y) holding [10x + y, 100 + x, 200 + y, 255].
+    fn picture() -> Vec<u8> {
+        let mut rows = vec![0u8; 2 * 20];
+        for y in 0..2 {
+            for x in 0..4 {
+                rows[y * 20 + x * 4..][..4].copy_from_slice(&[(10 * x + y) as u8, 100 + x as u8, 200 + y as u8, 255]);
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn half_size_takes_every_other_pixel_of_every_other_row() {
+        let (w, h, raw) = rgb_rows(4, 2, 20, false, &picture(), 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(raw, [0, 0, 100, 200, 20, 102, 200]);
+    }
+
+    #[test]
+    fn whole_takes_every_pixel_and_bgra_is_turned() {
+        let (w, h, raw) = rgb_rows(4, 2, 20, false, &picture(), 1);
+        assert_eq!((w, h), (4, 2));
+        assert_eq!(raw.len(), 2 * (1 + 4 * 3));
+        assert_eq!(raw[..7], [0, 0, 100, 200, 10, 101, 200]);
+        assert_eq!(raw[13..20], [0, 1, 100, 201, 11, 101, 201]);
+        // BGRA: the first and third channel change places.
+        let (_, _, turned) = rgb_rows(4, 2, 20, true, &picture(), 1);
+        assert_eq!(turned[..4], [0, 200, 100, 0]);
+    }
+
+    #[test]
+    fn a_picture_of_one_pixel_stays_one() {
+        let (w, h, raw) = rgb_rows(1, 1, 4, false, &[7, 8, 9, 255], 2);
+        assert_eq!((w, h, raw), (1, 1, vec![0, 7, 8, 9]));
     }
 }
 
