@@ -39,7 +39,7 @@ The same and the rest (ray tracing on, stopping a run, reading its log, the faul
 
 Results on the Mac above:
 
-- **Tests:** 1,133 passed, 0 failed, 50 ignored (2026-12-08, on upstream 9b3d8db9); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
+- **Tests:** 1,143 passed, 0 failed, 50 ignored (2026-12-08, on upstream 447b9cb1 as it came; not run again since its #2586 was taken out here, which takes one test with it: the Mac wanted a restart first, 7.6); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
 - **Smoke:** the stand-in title is loaded, patched, bound and run to its end.
 
 ## 3. What the host offers
@@ -251,6 +251,8 @@ New queues asked for by hand in a run without any fault (`queues <tag>` in `LARP
 A probe for the state did not get there (`tools/macos/probes/order`, `stopped`): 64 draws in a row whose every pixel runs for a second were each ended about 91 ms in and reported as `InnocentVictim`, never as the cause, and the queue ran its mark after every one of them. So an ended draw alone does not make this Mac ignore a queue (VIctory-macOS: after the second, on an M5 Pro with macOS 27.0.1); the page faults do.
 
 `LARP_QUEUES_RENEW=0` leaves the queues alone and sends no pulse; `1` asks for both on any host.
+
+**Where it was not enough (2026-12-08, three runs of one evening).** After a hang a fence did not come; the wait was ended from the waiting thread after its 12 s (`card waits: a fence did not come; signalled from the waiting thread`), and the submitting thread then stayed where it was, preparing a submission of 32 to 37 lists, until 20 s without a frame had passed and the title's watchdog ended the title (`stall: no frame begun for 20 s ... preparing a submission ... for 19902.2 ms`, then the title's own write to address 0). In two of the three the queues had been made again once already, a minute or two before. So the overdue wait as it stands leaves too little of the watchdog's time for what comes after it, and what the submitting thread waits in then is not known (no wait of the layer's was noted). Not fixed. Those runs were on a Mac whose hangs had come back that evening for a reason not found (7.6).
 
 ### 4.22 MetalFX in DLSS's place, generated frames, and the display's own pixels
 
@@ -535,6 +537,28 @@ What is left is what a single program reads. Metal's shader validation does not 
 - `LARP_CARD_TIMES` has only zeros here (section 3), and the one run with it stood still twelve seconds into the world.
 - With `D3DM_MTL4=0` host ray tracing refuses structures (their host size is larger than the range the title gave) and the one run stood still.
 - Under the profile of 6.3 about half of the timestamp pairs are not answered inside their commit's time and are left out.
+
+### 7.6 A process that does not finish exiting, and GPU memory nothing frees
+
+Seen once (2026-12-08; macOS 27.2.1, D3DMetal 4.0 beta 3, a signed loader). A test start of the title that had seven hangs, a queue ignored and its queues made again twice in 75 seconds was ended as every test start is (`wineserver -k`, then its processes killed). Its Wine process never finished exiting: half an hour later `ps` still had it, as `(wine)` in state `E` with no memory of its own, and the launcher's pad helper behind it in the same state. From then on macOS released nothing its GPU driver held for any process that ended. Eleven more runs of the title each left their GPU memory behind, and with no game and no Wine running:
+
+- the kernel counted 357,000 `AGXResource` and 342,000 `IOGPUBufferMemoryDescriptor` objects (`ioclasscount`), and they stayed;
+- 119 GB of the 128 were in use, 62 GB of that in the compressor (87 GB before it), with no process above 0.6 GB, and the swap file was filling;
+- the registry (`ioreg -l`) held connections marked inactive of 83 processes that no longer existed: the eleven `wine` with their `AGXDeviceUserClient` and `IOSurfaceRootUserClient`, their `explorer.exe` and `winedevice.exe`, the pad helpers, and processes that have nothing to do with the layer (a printing daemon's, Docker's). The teardown of connections stood still for the whole system.
+
+The user saw it as "something eating the RAM". Only a restart of the Mac gives the memory back.
+
+What it did to that evening's measurements: every start after that one ran on a Mac short of memory with a GPU driver in that state, and every one of them had hangs, whatever it was built from. They say nothing about which change brought the hangs (see the revert of upstream's #2586 in this branch's history).
+
+What is done about it: `tools/macos/larp.sh run` looks for a Wine process still exiting after twenty seconds and does not start then (`larp_stuck_exit` in `env.sh`; `LARP_START_ANYWAY=1` starts all the same), tried against the stuck process itself. Not done: finding what the kernel waits for in such a process's end (its queues held work the card never finished, and the layer keeps a hung set of queues alive beside the new ones, 4.21), or a gentler end for a run whose queue is hung.
+
+By hand:
+
+```sh
+ps -axo pid,stat,etime,comm | awk '$2 ~ /E/'        # a process that stays here is stuck in its exit
+ioclasscount | tr ',' '\n' | grep -E 'AGXResource|IOGPUBufferMemoryDescriptor'   # hundreds of thousands with no game running
+top -l 1 -n 0 | grep PhysMem                         # tens of GB in the compressor that no process owns
+```
 
 ## 8. Not checked yet
 

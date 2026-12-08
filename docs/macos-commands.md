@@ -60,6 +60,11 @@ sh -c '. tools/macos/env.sh; "$(dirname "$WINE")/wineserver" -k' tools/macos/lar
 # Shows what is still there. Nothing printed: nothing runs.
 # Two titles in one prefix can run the Mac out of GPU memory.
 pgrep -fl 'larp\.exe|larp\.sh run|wineserver'
+
+# A process that stays in state E never finished exiting: macOS then frees no GPU memory of
+# anything that ends, each run leaves gigabytes behind, and only a restart of the Mac helps
+# (macos.md 7.6). `larp.sh run` looks for one and does not start then.
+ps -axo pid,stat,etime,comm | awk '$2 ~ /E/'
 ```
 
 ## 4. Watch a run

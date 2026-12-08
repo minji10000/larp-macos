@@ -23,6 +23,13 @@ if [ "${1:-}" = pads ]; then
     larp_pads
     exit 0
 fi
+# No start on a Mac that frees no GPU memory any more (`larp_stuck_exit`):
+# the run would add its own to what is held, and the hangs that led here
+# come the sooner for it. LARP_START_ANYWAY=1 starts all the same.
+if [ "${1:-}" = run ] && [ "${LARP_START_ANYWAY:-0}" != 1 ] && stuck="$(larp_stuck_exit)"; then
+    echo "not started: process $stuck of an earlier run has not finished exiting, and macOS frees no GPU memory of ended processes while it stands (docs/macos.md 7.6). Restart the Mac; LARP_START_ANYWAY=1 starts all the same." >&2
+    exit 1
+fi
 if [ "${LARP_DIAGNOSTICS:-0}" = 1 ]; then
     cargo build --quiet --profile diag -p larp --features diagnostics --target "$TARGET"
     larp="$ROOT/target/$TARGET/diag/larp.exe"

@@ -96,6 +96,34 @@ if [ ! -f "$LARP_PAD_WAKE_TOOL" ] || [ "$ROOT/tools/macos/pad-wake.c" -nt "$LARP
     fi
 fi
 
+# A Wine process that does not finish exiting (docs/macos.md 7.6): its number,
+# if there is one. A title's process ended while its GPU queue was hung has
+# stayed in `ps`'s state E for good, at no memory of its own, and from then
+# on macOS freed nothing the GPU driver held for any process that ended: each
+# later run of the title left its eight gigabytes or so behind, until the
+# Mac was restarted. A small process passes through that state in
+# milliseconds and a title's, with its tens of gigabytes to give back, in
+# seconds: one that is still in it after twenty is taken for stuck.
+larp_stuck_exit() {
+    seen="$(ps -axo pid=,stat=,comm= | awk '$2 ~ /E/ && $3 ~ /^\((wine|wineserver|explorer|winedevice|larp)/ {print $1}')"
+    [ -n "$seen" ] || return 1
+    tries=0
+    while [ "$tries" -lt 10 ]; do
+        sleep 2
+        tries=$((tries + 1))
+        left=""
+        for pid in $seen; do
+            if ps -o stat= -p "$pid" 2> /dev/null | grep -q E; then
+                left="$left $pid"
+            fi
+        done
+        seen="$left"
+        [ -n "$seen" ] || return 1
+    done
+    set -- $seen
+    echo "$1"
+}
+
 # Game pads for the run that follows (docs/macos.md, "Game pads"). Wine's
 # HID bus leaves pads to SDL, and SDL leaves a pad to Apple's GameController
 # framework when that says it supports the pad's HID device. For a pad the
