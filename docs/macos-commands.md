@@ -21,6 +21,7 @@ TITLE="$HOME/Library/Application Support/larp-macos/title/game_scarlett_master.e
 | `LARP_UPSCALER=dlss LARP_UPSCALER_SCALE='ultra performance' LARP_FRAME_GENERATION=4x LARP_FRAME_GENERATOR=mvfg tools/macos/larp.sh run ...` | For this start: MetalFX upscales in the title's own upscaler's place (through Apple's DLSS bridge) from a third of the output size a side, and the layer generates three pictures between two of the title's. The same four are rows of the settings menu, kept in the title's `settings.ini`: "Upscaler", "Upscaler mode", "Frame generation", "Frame generator" ([macos.md, 4.22](macos.md#422-metalfx-in-dlsss-place-generated-frames-and-the-displays-own-pixels)). |
 | `LARP_FRAME_RATE=60 tools/macos/larp.sh run ...` | Lifts the title's cap of 30 frames a second (`30`, `40`, `60`). |
 | `MTL_HUD_ENABLED=1 tools/macos/larp.sh run ...` | Metal's own frame-time overlay in the window. |
+| `tools/macos/own-wine.sh` | Makes a copy of the Wine the scripts find, with a code signature on its loader, and has the scripts run it from then on: on a Wine without one the title's GPU page faults come within minutes ([macos.md, 4.23](macos.md#423-a-signed-loader-and-what-its-absence-costs)). Takes no space on APFS. `--check` says whether the Wine in use is signed, `--remove` goes back. |
 | `tools/macos/larp.sh pads` | Lists the game pads the Mac has and says how a run would take them. Nothing is started. |
 | `LARP_PADS=hid tools/macos/larp.sh run ...` | Has SDL take the pads from IOHID itself (`mfi`: leaves them to Apple's GameController framework). Unset, the script looks and chooses. |
 
@@ -150,7 +151,18 @@ grep -a 'FIRST NOT DONE' "$LOG"
 
 `LARP_METAL_TRAIL=each` puts a barrier and a timestamp behind every dispatch; of a submission the card ends, the tool prints the first piece of work that was not done (`FIRST NOT DONE`). `LARP_NAME_THREADS=1` has the layer give that piece the title's program hash as its name. It costs two thirds of the frame rate. `tools/macos/metal-serial.m` is built and loaded the same way (`LARP_METAL_SERIAL=each`: only the barriers).
 
-The small D3D12 program that asks D3DMetal one question at a time (null views, reads past a buffer's end, ray queries at bad data):
+To see what the window's layer does at each present (how long a drawable is waited for; whether a covered window is what slows a run), build the watcher and load it the same way:
+
+```sh
+/usr/bin/clang -arch x86_64 -dynamiclib -fobjc-arc -O2 -framework QuartzCore -framework Metal -framework Foundation \
+    -o target/macos/liblarp-metal-drawables.dylib tools/macos/metal-drawables.m
+LARP_METAL_DRAWABLES=observe LARP_INSERT_LIBRARIES="$PWD/target/macos/liblarp-metal-drawables.dylib" \
+    tools/macos/larp.sh run "$TITLE" --execute --console series-x 2>&1 | grep metal-drawables
+```
+
+To look at the frame generator's own pictures, which no captured frame holds: with `LARP_CAPTURE=<folder>` set, `touch <folder>/ours` saves the next twelve pictures it shows as `ours-<n>-title.png` and `ours-<n>-generated-<i>.png`, at half size.
+
+The small D3D12 program that asks D3DMetal one question at a time (null views, reads past a buffer's end, ray queries at bad data, what its NGX core offers):
 
 ```sh
 (cd tools/macos/probes/order && PATH="/opt/homebrew/opt/rustup/bin:$PATH" cargo build --target x86_64-pc-windows-gnullvm)
