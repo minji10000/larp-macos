@@ -105,6 +105,10 @@ touch /path/to/folder/now
 LARP_PIPELINES_FILE='Z:\path\to\pipelines.txt' D3DM_SUPPORT_DXR=1 tools/macos/larp.sh run "$TITLE" --execute --console series-x
 echo "rays sun_shadows miss" > /path/to/pipelines.txt
 
+# New host queues and a new swap chain at the next present, as when macOS stops listening to
+# a queue (macos.md 4.21): the tag is any word, another one each time.
+echo "queues 1" >> /path/to/pipelines.txt
+
 # Plays pad steps from lines added to a file: `press A`, `press A 3000` (held three
 # seconds), `down A`, `up A`, `stick l 0 1`, `trigger r 1`.
 LARP_INPUT_LIVE='Z:\path\to\live.txt' tools/macos/larp.sh run "$TITLE" --execute --console series-x

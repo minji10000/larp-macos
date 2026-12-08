@@ -67,8 +67,15 @@ thread_local! {
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
-    /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
-    queues: [ID3D12CommandQueue; 2],
+    /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`, and the
+    /// copy queue behind them (`renew::COPY`): copies from upload memory
+    /// into buffers in the card's memory, run beside the host queues
+    /// ([`Host::copy_send`]). A set that is made again where the system
+    /// stops listening to it ([`Host::renew_queues`]).
+    queues: renew::Queues,
+    /// What shows at each present that the queues run work, where that is
+    /// asked ([`renew::wanted`]); made at the first present.
+    pulse: OnceLock<Option<renew::Pulse>>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -90,10 +97,8 @@ pub(crate) struct Host {
     /// The graphics queue's fence value signalled behind the layer's last
     /// sends ([`Host::sends_signal`]).
     sends_at: std::sync::atomic::AtomicU64,
-    /// The copy queue: copies from upload memory into buffers in the
-    /// card's memory, run beside the host queues ([`Host::copy_send`]); its
-    /// fence, signalled behind each send.
-    copy_queue: ID3D12CommandQueue,
+    /// The copy queue's fence, signalled behind each send
+    /// ([`Host::copy_send`]).
     copy_fence: ID3D12Fence,
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
@@ -621,6 +626,14 @@ impl Spans {
 }
 
 mod copy_stream;
+mod renew;
+
+/// Asks for new host queues at the next present ([`Host::renew_queues`]),
+/// whatever their pulse says: a line of `LARP_PIPELINES_FILE` does, to see
+/// that a title goes on across the change.
+pub(crate) fn ask_new_queues() {
+    renew::ask();
+}
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -3191,23 +3204,9 @@ fn create() -> windows::core::Result<Host> {
             .flatten();
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
-            Some(queue) => queue,
-            None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                ..Default::default()
-            })?,
-        };
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
-            ..Default::default()
-        })?;
+        let queues = renew::make(&device, crate::slfg::device_made(&device))?;
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: D3D12_COMMAND_LIST_TYPE_COPY,
-            ..Default::default()
-        })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -3221,7 +3220,8 @@ fn create() -> windows::core::Result<Host> {
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
-            queues: [queue, compute],
+            queues: renew::Queues::new(queues),
+            pulse: OnceLock::new(),
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -3229,7 +3229,6 @@ fn create() -> windows::core::Result<Host> {
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
-            copy_queue,
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
@@ -8401,7 +8400,7 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
-                        self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        self.queues[renew::COPY].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
                 };
@@ -8432,7 +8431,7 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
-                    self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    self.queues[renew::COPY].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
             };
@@ -8451,14 +8450,14 @@ impl Host {
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
-    /// work so [`Host::copy_queue`] can advance and signal concurrently with
+    /// work so the copy queue can advance and signal concurrently with
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            if let Err(e) = unsafe { self.queues[renew::COPY].Signal(&self.copy_fence, value) } {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
@@ -10565,7 +10564,7 @@ impl Host {
         }
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
-        if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
+        if let Err(e) = unsafe { self.queues[renew::COPY].Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
         crate::pieces::copies_waited();
@@ -14127,6 +14126,17 @@ static EVENTS_NOT_SET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// the wait wakes every 2 ms (16 ms once it has waited 128 ms) and reads the fence itself. An
 /// event set late, for a value waited for before, ends nothing early: the value is read again.
 fn fence_reached_within(fence: &ID3D12Fence, value: u64, event: HANDLE, limit: u32) -> bool {
+    fence_reached_in(fence, value, event, limit, &renew::OVERDUE, renew::OVERDUE_MS)
+}
+
+/// [`fence_reached_within`], with what its waits know of a fence that did
+/// not come and after how many milliseconds a wait with no end is taken for
+/// one (`renew::Overdue`): where the queues are made again when the system
+/// stops listening to them ([`renew::wanted`]: a Mac), such a wait ends by
+/// signalling the fence from here, and new queues are asked for. The card
+/// has then not done what the fence stood for; the other end of that wait
+/// was the title's watchdog (docs/macos.md 4.21).
+fn fence_reached_in(fence: &ID3D12Fence, value: u64, event: HANDLE, limit: u32, overdue: &renew::Overdue, overdue_ms: u128) -> bool {
     use windows::Win32::Foundation::WAIT_TIMEOUT;
     static POLLED: OnceLock<bool> = OnceLock::new();
     let polled = *POLLED.get_or_init(|| {
@@ -14158,8 +14168,64 @@ fn fence_reached_within(fence: &ID3D12Fence, value: u64, event: HANDLE, limit: u
         if limit != INFINITE && waited >= u128::from(limit) {
             return false;
         }
+        if limit == INFINITE
+            && renew::wanted()
+            && let Some(first) = overdue.ends(waited, overdue_ms)
+        {
+            // SAFETY: a fence of ours, signalled from here in place of the queue.
+            let signalled = unsafe { fence.Signal(value) };
+            if first {
+                tracing::warn!(
+                    value,
+                    waited_ms = waited as u64,
+                    signalled = signalled.is_ok(),
+                    "card waits: a fence did not come; signalled from the waiting thread so that the title goes on, and new host \
+                     queues are asked for (what the card was given before it may not have run; docs/macos.md 4.21)"
+                );
+            }
+            return true;
+        }
         // SAFETY: an event of ours.
         slept = unsafe { WaitForSingleObject(event, if waited < 128 { 2 } else { 16 }) } == WAIT_TIMEOUT;
+    }
+}
+
+#[cfg(test)]
+mod overdue_wait_tests {
+    use super::*;
+
+    /// On a Mac host: a wait with no end for a fence nothing signals ends
+    /// once it is overdue, with the fence at the value waited for, and asks
+    /// for new queues; the waits after it end at once until the queues are
+    /// made again; a wait with a limit is left to its limit.
+    #[test]
+    fn a_wait_with_no_end_for_a_fence_nothing_signals_ends_by_signalling_it() {
+        if !(larp_core::host::on_macos() && renew::wanted()) || std::env::var("LARP_FENCE_EVENTS").as_deref() == Ok("trust") {
+            return;
+        }
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        // SAFETY: plain object creation; a fence and an event of the test's own.
+        unsafe {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let overdue = renew::Overdue::new();
+            assert!(!fence_reached_in(&fence, 1, event, 60, &overdue, 20), "a wait with a limit ends at its limit");
+            assert_eq!(fence.GetCompletedValue(), 0);
+            assert!(!overdue.asked());
+            let began = std::time::Instant::now();
+            assert!(fence_reached_in(&fence, 5, event, INFINITE, &overdue, 150));
+            assert!(began.elapsed() >= std::time::Duration::from_millis(150), "not before it is overdue");
+            assert_eq!(fence.GetCompletedValue(), 5, "the fence was signalled from the wait");
+            assert!(overdue.asked(), "new queues are asked for");
+            let began = std::time::Instant::now();
+            assert!(fence_reached_in(&fence, 6, event, INFINITE, &overdue, 600_000));
+            assert!(began.elapsed() < std::time::Duration::from_secs(5), "the next such wait ends at once");
+            assert_eq!(fence.GetCompletedValue(), 6);
+            overdue.renewed();
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
     }
 }
 
@@ -17131,6 +17197,13 @@ impl Host {
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
         }
+        // The queues' pulse, and new queues where one of them runs nothing
+        // more or new ones were asked for (`renew`). The swap chain presents
+        // on the queue it was made with, so it goes with them and is made
+        // again right below.
+        if let Some(why) = self.queues_to_renew() {
+            self.renew_queues(&mut presenter, &why, frame);
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -17323,6 +17396,113 @@ impl Host {
             #[cfg(not(feature = "diagnostics"))]
             Some(false)
         }
+    }
+
+    /// At a present: sends the queues' pulse where it is wanted
+    /// ([`renew::wanted`]) and says why the queues are to be made again, if
+    /// they are: one of them ran none of its last beats (the system ignores
+    /// what it is given, docs/macos.md 7.1), or new ones were asked for by
+    /// hand ([`ask_new_queues`]). Never with Streamline's frame generation,
+    /// whose swap chain and direct queue are its own proxies.
+    fn queues_to_renew(&self) -> Option<String> {
+        let asked = renew::asked();
+        let pulse = renew::wanted()
+            .then(|| {
+                self.pulse.get_or_init(|| {
+                    renew::Pulse::new(&self.device)
+                        .inspect_err(|e| tracing::warn!(error = %e, "host queues: no pulse, so a queue the system ignores goes unseen"))
+                        .ok()
+                })
+            })
+            .and_then(Option::as_ref);
+        let verdict = pulse.map(|pulse| pulse.beat(&self.queues));
+        if crate::slfg::live() {
+            return None;
+        }
+        if renew::OVERDUE.asked() {
+            return Some("a wait for the card did not end".to_owned());
+        }
+        if asked {
+            return Some("asked for".to_owned());
+        }
+        match (pulse, verdict) {
+            (Some(pulse), Some(renew::Verdict::Ignored(queue))) if pulse.renewal_allowed(self.queues.made()) => {
+                Some(format!("the {} queue ran none of its last {} marks", renew::Pulse::name(queue), renew::MISSES))
+            }
+            _ => None,
+        }
+    }
+
+    /// New host queues in place of the current ones, and no swap chain
+    /// until the present that called makes one on the new graphics queue.
+    ///
+    /// Under the submission lock, with every flight landed, so nothing is
+    /// between a queue's lists and its signal. The fences are the device's
+    /// and stay: what the old queues were still to signal is waited for a
+    /// moment (a queue the system ignores signals at once), and a value
+    /// that has not come by then is signalled on the new queue, so that no
+    /// wait of the layer's or of a queue's stands for good. What the old
+    /// queues did not run is lost: a copy into a buffer or texture the
+    /// title does not write again leaves it as it was.
+    fn renew_queues(&self, presenter: &mut Option<Presenter>, why: &str, frame: u64) {
+        // SAFETY: a plain query.
+        if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
+            tracing::warn!(error = %e, "host queues: not made again, the device is removed");
+            return;
+        }
+        let set = match renew::make(&self.device, None) {
+            Ok(set) => set,
+            Err(e) => {
+                tracing::warn!(error = %e, why, "host queues: no new ones could be made");
+                return;
+            }
+        };
+        let began = std::time::Instant::now();
+        let mut late_signals = 0;
+        let sets = {
+            let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
+            let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            drop(locking);
+            self.settle(&mut submitted, WHY_SYNC);
+            let behind = [
+                (&self.fences[crate::queues::GRAPHICS], submitted[crate::queues::GRAPHICS], crate::queues::GRAPHICS),
+                (&self.fences[crate::queues::COMPUTE], submitted[crate::queues::COMPUTE], crate::queues::COMPUTE),
+                (&self.copy_fence, self.copy_sent.load(Ordering::Acquire), renew::COPY),
+                (&self.tiles_fence, self.tiles_sent.load(Ordering::Acquire), crate::queues::GRAPHICS),
+            ];
+            // SAFETY: plain queries.
+            let reached = |fence: &ID3D12Fence, value: u64| unsafe { fence.GetCompletedValue() } >= value;
+            while behind.iter().any(|&(fence, value, _)| !reached(fence, value)) && began.elapsed() < std::time::Duration::from_millis(500) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let sets = self.queues.replace(set);
+            for (fence, value, queue) in behind {
+                if !reached(fence, value) {
+                    late_signals += 1;
+                    // SAFETY: our new queue and a fence of ours.
+                    let _ = unsafe { self.queues[queue].Signal(fence, value) };
+                }
+            }
+            sets
+        };
+        // As before a resize: nothing of ours still holds a back buffer,
+        // and the swap chain goes before the window gets another.
+        crate::dlssfg::before_resize();
+        crate::slfg::resizing();
+        SHOWN_IN.store(0, Ordering::Release);
+        *presenter = None;
+        renew::OVERDUE.renewed();
+        let marks_lost = self.pulse.get().and_then(Option::as_ref).map_or(0, renew::Pulse::renewed);
+        tracing::warn!(
+            why,
+            frame,
+            sets,
+            marks_lost,
+            late_signals,
+            ms = began.elapsed().as_millis() as u64,
+            "host queues: made again, and the swap chain with them (macOS stops listening to a queue after GPU errors, \
+             docs/macos.md 7.1); what the old queues did not run is missing"
+        );
     }
 
     fn presenter(

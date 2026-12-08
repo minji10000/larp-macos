@@ -28,6 +28,12 @@
 //!                           `rays_switch_live`); applied when the file's
 //!                           `rays` lines change, and what the settings
 //!                           menu switches is switched the same way
+//! queues <tag>              when the tag is another than last time: the
+//!                           host queues and the swap chain are made
+//!                           again at the next present, as they are when
+//!                           the system stops listening to a queue
+//!                           (`crate::host`, `renew`): to see that the
+//!                           title goes on across the change
 //! ```
 //!
 //! A listing's lines: how often the pipeline was bound in that second,
@@ -70,6 +76,8 @@ struct Said {
     all: bool,
     /// Families of rays and what is asked of each (`Some(true)`: all miss).
     rays: Vec<(String, Option<bool>)>,
+    /// The tag of the last `queues` line.
+    queues: Option<String>,
 }
 
 fn read(text: &str) -> Said {
@@ -93,6 +101,11 @@ fn read(text: &str) -> Said {
             Some("list") => {
                 if let Some(new) = words.next() {
                     said.tag = Some(new.to_owned());
+                }
+            }
+            Some("queues") => {
+                if let Some(new) = words.next() {
+                    said.queues = Some(new.to_owned());
                 }
             }
             Some("rays") => {
@@ -129,10 +142,17 @@ pub(crate) fn start() {
     let follow = move || {
         let mut last_tag: Option<String> = None;
         let mut last_rays = Vec::new();
+        let mut last_queues: Option<String> = None;
         let mut first = true;
         loop {
             let text = std::fs::read(&path).unwrap_or_default();
-            let Said { skip, tag, order, all, rays } = read(&String::from_utf8_lossy(&text));
+            let Said { skip, tag, order, all, rays, queues } = read(&String::from_utf8_lossy(&text));
+            // (As with a listing: what the file holds at the start asks for nothing.)
+            if queues != last_queues && !first && let Some(tag) = &queues {
+                tracing::info!(tag, "pipelines: new host queues asked for, from the file");
+                crate::host::ask_new_queues();
+            }
+            last_queues = queues;
             if rays != last_rays {
                 for (family, to) in &rays {
                     crate::shader_replace::set_trace_family(family, *to);
@@ -241,6 +261,14 @@ mod tests {
         assert_eq!(said.tag.as_deref(), Some("2"));
         assert!(said.order.is_empty() && !said.all);
         assert_eq!(read("skip\nlist\nother 1\norder"), Said::default());
+    }
+
+    #[test]
+    fn the_file_asks_for_new_host_queues_by_a_tag() {
+        assert_eq!(read("skip 34fb51b8a0312e82").queues, None);
+        assert_eq!(read("queues 1\n").queues.as_deref(), Some("1"));
+        assert_eq!(read("queues 1\nQueues again # the last one counts\n").queues.as_deref(), Some("again"));
+        assert_eq!(read("queues\n# queues 2\n").queues, None);
     }
 
     #[test]
