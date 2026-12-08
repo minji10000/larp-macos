@@ -39,7 +39,7 @@ The same and the rest (ray tracing on, stopping a run, reading its log, the faul
 
 Results on the Mac above:
 
-- **Tests:** 1,143 passed, 0 failed, 50 ignored (2026-12-08, on upstream 447b9cb1 as it came; not run again since its #2586 was taken out here, which takes one test with it: the Mac wanted a restart first, 7.6); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
+- **Tests:** 1,143 passed, 0 failed, 50 ignored (2026-12-08, on upstream 447b9cb1); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
 - **Smoke:** the stand-in title is loaded, patched, bound and run to its end.
 
 ## 3. What the host offers
@@ -252,7 +252,7 @@ A probe for the state did not get there (`tools/macos/probes/order`, `stopped`):
 
 `LARP_QUEUES_RENEW=0` leaves the queues alone and sends no pulse; `1` asks for both on any host.
 
-**Where it was not enough (2026-12-08, three runs of one evening).** After a hang a fence did not come; the wait was ended from the waiting thread after its 12 s (`card waits: a fence did not come; signalled from the waiting thread`), and the submitting thread then stayed where it was, preparing a submission of 32 to 37 lists, until 20 s without a frame had passed and the title's watchdog ended the title (`stall: no frame begun for 20 s ... preparing a submission ... for 19902.2 ms`, then the title's own write to address 0). In two of the three the queues had been made again once already, a minute or two before. So the overdue wait as it stands leaves too little of the watchdog's time for what comes after it, and what the submitting thread waits in then is not known (no wait of the layer's was noted). Not fixed. Those runs were on a Mac whose hangs had come back that evening for a reason not found (7.6).
+**Where it was not enough (2026-12-08, three runs of one evening).** After a hang a fence did not come; the wait was ended from the waiting thread after its 12 s (`card waits: a fence did not come; signalled from the waiting thread`), and the submitting thread then stayed where it was, preparing a submission of 32 to 37 lists, until 20 s without a frame had passed and the title's watchdog ended the title (`stall: no frame begun for 20 s ... preparing a submission ... for 19902.2 ms`, then the title's own write to address 0). In two of the three the queues had been made again once already, a minute or two before. So the overdue wait as it stands leaves too little of the watchdog's time for what comes after it, and what the submitting thread waits in then is not known (no wait of the layer's was noted). Not fixed. Those runs were on a Mac whose GPU driver was in a bad way that evening (7.6).
 
 ### 4.22 MetalFX in DLSS's place, generated frames, and the display's own pixels
 
@@ -548,7 +548,9 @@ Seen once (2026-12-08; macOS 27.2.1, D3DMetal 4.0 beta 3, a signed loader). A te
 
 The user saw it as "something eating the RAM". Only a restart of the Mac gives the memory back.
 
-What it did to that evening's measurements: every start after that one ran on a Mac short of memory with a GPU driver in that state, and every one of them had hangs, whatever it was built from. They say nothing about which change brought the hangs (see the revert of upstream's #2586 in this branch's history).
+What it did to that evening's measurements: every start after that one ran on a Mac short of memory with a GPU driver in that state, and every one of them had hangs, whatever it was built from. They say nothing about which change brought the hangs. One had been blamed before that, on three runs against one: upstream's #2586 of that day (ten tiled shadow programs as lane pairs on 32-lane hosts, which an Apple GPU is), and it was taken out of this branch for a night.
+
+After the restart (the next start of the Mac, the same sunlit morning scene, each start left alone for 75 s in the world): four starts of that tree and four with #2586 back, none of the eight with an error of the card's, at 13.7 to 15.5 of the title's frames a second, and the kernel's count of `AGXResource` back at 1,700 to 3,300 after each. So #2586 is in again, and that evening's hangs were the Mac's and not a change's, as far as starts left alone can say; the runs that had ended in the title's watchdog were being played. The first sign that evening had come an hour before the process stuck: `Impacting Interactivity` errors (`kIOGPUCommandBufferCallbackErrorImpactingInteractivity`), a kind not seen on this Mac until then, in runs after one under the GPU profile that had had six hangs.
 
 What is done about it: `tools/macos/larp.sh run` looks for a Wine process still exiting after twenty seconds and does not start then (`larp_stuck_exit` in `env.sh`; `LARP_START_ANYWAY=1` starts all the same), tried against the stuck process itself. Not done: finding what the kernel waits for in such a process's end (its queues held work the card never finished, and the layer keeps a hung set of queues alive beside the new ones, 4.21), or a gentler end for a run whose queue is hung.
 
