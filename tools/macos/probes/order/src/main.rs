@@ -19,6 +19,11 @@
 //!       what the host's NGX core says it has (on a Mac: Apple's, on MetalFX), and whether it
 //!       makes DLSS (1), frame generation (11) and ray reconstruction (13) on this device
 //!
+//!   wine .../order.exe bias
+//!       a sampler's level bias (MipLODBias), which a title sets below zero while an upscaler
+//!       renders small: is it applied to a draw's Sample, from a sampler heap and from a static
+//!       sampler, and to SampleLevel? And SampleBias with a plain sampler beside them
+//!
 //!   wine .../order.exe stopped [tries] [seconds]
 //!       draws macOS ends as hangs until their queue runs nothing more: does a queue made
 //!       before then run work, and one made after?
@@ -170,6 +175,241 @@ fn main() {
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
         let mut gpu = Gpu { device: device.clone(), queue, fence, signalled: 0 };
+
+        // A sampler's level bias. A texture of 256x256 whose level n holds (n + 1) x 25 of 255
+        // everywhere is drawn over a target of 64x64, four texels to a pixel: level 2 with no
+        // bias, by a trilinear sampler, so what is read back says which level was sampled.
+        if std::env::args().nth(1).as_deref() == Some("bias") {
+            const LEVELS: usize = 9;
+            let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+            let texture_desc = |width: u64, levels: u16, flags| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: width,
+                Height: width as u32,
+                DepthOrArraySize: 1,
+                MipLevels: levels,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = texture_desc(256, LEVELS as u16, D3D12_RESOURCE_FLAG_NONE);
+            let mut texture: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&default, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture).expect("a texture");
+            let texture = texture.unwrap();
+            let mut layouts = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); LEVELS];
+            let mut total = 0u64;
+            device.GetCopyableFootprints(&desc, 0, LEVELS as u32, 0, Some(layouts.as_mut_ptr()), None, None, Some(&mut total));
+            let upload = buffer(&device, total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut data = std::ptr::null_mut();
+            upload.Map(0, None, Some(&mut data)).unwrap();
+            for (level, layout) in layouts.iter().enumerate() {
+                let rows = layout.Footprint.RowPitch as usize * layout.Footprint.Height as usize;
+                std::slice::from_raw_parts_mut(data.cast::<u8>().add(layout.Offset as usize), rows).fill((level as u8 + 1) * 25);
+            }
+            upload.Unmap(0, None);
+            let target_desc = texture_desc(64, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+            let mut target: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&default, D3D12_HEAP_FLAG_NONE, &target_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target).expect("a target");
+            let target = target.unwrap();
+            let mut target_layout = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut target_bytes = 0u64;
+            device.GetCopyableFootprints(&target_desc, 0, 1, 0, Some(&mut target_layout), None, None, Some(&mut target_bytes));
+            let back = buffer(&device, target_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let heap = |kind, count, shown: bool| -> ID3D12DescriptorHeap {
+                device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: count,
+                        Flags: if shown { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE },
+                        NodeMask: 0,
+                    })
+                    .expect("a descriptor heap")
+            };
+            let targets = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, false);
+            device.CreateRenderTargetView(&target, None, targets.GetCPUDescriptorHandleForHeapStart());
+            let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true);
+            device.CreateShaderResourceView(&texture, None, views.GetCPUDescriptorHandleForHeapStart());
+            let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 2, true);
+            let sampler_step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
+            let source = r#"
+Texture2D<float4> tex : register(t0);
+SamplerState biased : register(s0);
+SamplerState plain : register(s1);
+SamplerState fixed_biased : register(s2);
+cbuffer C : register(b0) { float shader_bias; float level; float pad0; float pad1; };
+struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.pos = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+float4 ps(V v) : SV_Target {
+    return float4(tex.Sample(biased, v.uv).r, tex.Sample(fixed_biased, v.uv).r, tex.SampleBias(plain, v.uv, shader_bias).r,
+                  tex.SampleLevel(biased, v.uv, level).r);
+}
+"#;
+            let stage = |entry: PCSTR, model: PCSTR| -> ID3DBlob {
+                let mut code = None;
+                let mut errors = None;
+                let done = D3DCompile(source.as_ptr().cast(), source.len(), s!("bias"), None, None, entry, model, 0, 0, &mut code, Some(&mut errors));
+                if let Err(e) = done {
+                    let text = errors.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned());
+                    panic!("the shader did not compile: {e} {text:?}");
+                }
+                code.unwrap()
+            };
+            let (vs, ps) = (stage(s!("vs"), s!("vs_5_1")), stage(s!("ps"), s!("ps_5_1")));
+            let sampler = |bias: f32| D3D12_SAMPLER_DESC {
+                Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                MipLODBias: bias,
+                MaxAnisotropy: 1,
+                ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+                BorderColor: [0.0; 4],
+                MinLOD: 0.0,
+                MaxLOD: 1000.0,
+            };
+            // Which level a value read back is: (n + 1) x 25 of 255, between two levels a part of each.
+            let level_of = |value: u8| value as f32 / 25.0 - 1.0;
+            println!("a sampler's level bias: a draw of a 256x256 texture at four texels to a pixel (level 2 with no bias)");
+            println!("  bias | Sample, sampler heap | Sample, static sampler | SampleBias, plain sampler | SampleLevel 2, sampler heap");
+            for bias in [-3.0f32, -2.0, -1.585, -1.0, -0.5, 0.0, 1.0, 2.0] {
+                let slot = samplers.GetCPUDescriptorHandleForHeapStart();
+                device.CreateSampler(&sampler(bias), slot);
+                device.CreateSampler(&sampler(0.0), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: slot.ptr + sampler_step });
+                let view_range = D3D12_DESCRIPTOR_RANGE {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: 0,
+                    RegisterSpace: 0,
+                    OffsetInDescriptorsFromTableStart: 0,
+                };
+                let sampler_range = D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, NumDescriptors: 2, ..view_range };
+                let table = |range: &D3D12_DESCRIPTOR_RANGE| D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: range } },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                };
+                let params = [
+                    table(&view_range),
+                    table(&sampler_range),
+                    D3D12_ROOT_PARAMETER {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                        Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 } },
+                        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                    },
+                ];
+                let plain = sampler(bias);
+                let fixed = D3D12_STATIC_SAMPLER_DESC {
+                    Filter: plain.Filter,
+                    AddressU: plain.AddressU,
+                    AddressV: plain.AddressV,
+                    AddressW: plain.AddressW,
+                    MipLODBias: bias,
+                    MaxAnisotropy: 1,
+                    ComparisonFunc: plain.ComparisonFunc,
+                    BorderColor: D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK,
+                    MinLOD: 0.0,
+                    MaxLOD: 1000.0,
+                    ShaderRegister: 2,
+                    RegisterSpace: 0,
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+                };
+                let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+                    NumParameters: params.len() as u32,
+                    pParameters: params.as_ptr(),
+                    NumStaticSamplers: 1,
+                    pStaticSamplers: &fixed,
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                };
+                let mut blob: Option<ID3DBlob> = None;
+                D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).expect("a root signature");
+                let blob = blob.unwrap();
+                let root: ID3D12RootSignature =
+                    device.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())).unwrap();
+                let mut pipeline = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.GetBufferPointer(), BytecodeLength: vs.GetBufferSize() },
+                    PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.GetBufferPointer(), BytecodeLength: ps.GetBufferSize() },
+                    SampleMask: u32::MAX,
+                    RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+                    PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    NumRenderTargets: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                pipeline.RTVFormats[0] = format;
+                pipeline.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
+                let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&pipeline).expect("the draw's pipeline");
+                let (allocator, list) = gpu.list();
+                list.Reset(&allocator, None).unwrap();
+                if bias == -3.0 {
+                    for (level, layout) in layouts.iter().enumerate() {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&texture),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level as u32 },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: std::mem::transmute_copy(&upload),
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *layout },
+                        };
+                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    }
+                    list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+                } else {
+                    list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                }
+                let target_view = targets.GetCPUDescriptorHandleForHeapStart();
+                list.OMSetRenderTargets(1, Some(&target_view), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 64.0, Height: 64.0, MinDepth: 0.0, MaxDepth: 1.0 }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 }]);
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.SetGraphicsRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
+                list.SetGraphicsRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                list.SetGraphicsRootDescriptorTable(1, samplers.GetGPUDescriptorHandleForHeapStart());
+                let constants = [bias.to_bits(), 2.0f32.to_bits(), 0, 0];
+                list.SetGraphicsRoot32BitConstants(2, 4, constants.as_ptr().cast(), 0);
+                list.DrawInstanced(3, 1, 0, 0);
+                list.ResourceBarrier(&[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: target_layout },
+                };
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&target),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                list.Close().unwrap();
+                gpu.run(&[&list]);
+                gpu.idle();
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut data)).unwrap();
+                let at = target_layout.Offset as usize + 32 * target_layout.Footprint.RowPitch as usize + 32 * 4;
+                let pixel = std::slice::from_raw_parts(data.cast::<u8>().add(at), 4).to_vec();
+                back.Unmap(0, None);
+                println!(
+                    "  {bias:5.2} | level {:5.2} (wanted {:4.2}) | level {:5.2} | level {:5.2} | level {:5.2}",
+                    level_of(pixel[0]),
+                    (2.0 + bias).max(0.0),
+                    level_of(pixel[1]),
+                    level_of(pixel[2]),
+                    level_of(pixel[3]),
+                );
+            }
+            return;
+        }
 
         // Is a compute pass the card is told to stop always stopped in time? Lists of
         // dispatches of one program on this queue for some seconds, each waited for, while

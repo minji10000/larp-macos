@@ -101,6 +101,7 @@ A run's picture and its pad can be had from files, with nobody at the Mac. Both 
 # Saves the next presented frame as frame-<n>.png each time the file `now` is made in the folder.
 LARP_CAPTURE='Z:\path\to\folder' tools/macos/larp.sh run "$TITLE" --execute --console series-x
 touch /path/to/folder/now
+# With LARP_CAPTURE_FULL=1 beside it the files hold every pixel; without, every other one of every other row.
 
 # With ray tracing on: switches a family of rays at once, as the menu's Mac tab does
 # (reflections, probes, gathers, sun_shadows, local_shadows, distant_shadows, cache_shadows,

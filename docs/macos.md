@@ -39,7 +39,7 @@ The same and the rest (ray tracing on, stopping a run, reading its log, the faul
 
 Results on the Mac above:
 
-- **Tests:** 1,132 passed, 0 failed, 50 ignored (2026-12-08, on upstream 9b3d8db9); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
+- **Tests:** 1,133 passed, 0 failed, 50 ignored (2026-12-08, on upstream 9b3d8db9); the five ignored hardware tests that apply (`every_rebound_stride_table_lives_until_the_list_is_released`, `page_boundary_shader_cache_replays_dispatch`, `readback_write_ranges_on_hardware`, `wait32_mask_on_guest_queues`, `shader_page_boundaries_dispatch` with `--features host`) passed when they were last run, on an earlier base.
 - **Smoke:** the stand-in title is loaded, patched, bound and run to its end.
 
 ## 3. What the host offers
@@ -287,6 +287,29 @@ Measured on the house's deck, left alone for forty seconds after the world came,
 | 3840x2160 | the same | 3 to each (4x) | 19.7 to 20.3 fps, 21.0 to 21.3 in a second run | about 80 to 84 |
 
 So four times the output's pixels cost nothing against the title's own upscaler at the same render size, and a generated picture at that size costs about a fifth of a frame a second. In play, not the same scene: the street outside by night at 3840x2160 with 2x, 16 to 19 fps of the title's at 6,300 to 8,600 draws; the house's inside at 1920x1080, performance (960x544) and 2x, 24 to 28 fps at 2,600 to 4,200 draws.
+
+**The render size, and a face.** At 3840x2160 from 1280x720 a character's face is soft. It is some 70 pixels wide when drawn and three times that when shown, and the scaler has little to go on: eyes without lids, a beard that is one stain, cloth with no weave. Looked at in pictures saved whole (`LARP_CAPTURE_FULL=1`; a saved picture is otherwise every other pixel of every other row, which cannot tell two render sizes above its own apart) of the shot the title starts the game on, the character from the front at a car park at dusk, with nobody at the pad, 5,200 to 5,600 draws a frame, every ray traced, 4x (2026-12-08, upstream 9b3d8db9):
+
+| Upscaler mode, render size | The title's frames | Shown | The face and the body |
+|---|---|---|---|
+| ultra performance, 1280x720 | 20.7 to 20.9 fps | about 83 | soft, as above; the skin of the arms one smooth tone |
+| performance, 1920x1088 | 17.4 fps | about 70 | lids and irises, the brows' hairs, the beard's strands, the cap's weave, the chain's links, the hairs on the arms, the nails |
+| quality, 2560x1440 | 14.1 fps | about 56 | a little more of the same: the cap's mesh, single hairs of the beard |
+
+So the first step up costs a sixth of the frames and gives most of what there is to have, and the second costs as much again for less. The user's settings name `performance` since.
+
+Two things it is not. Not the textures' levels: the title biases its samplers by the render size's part of the output and one level more, as FidelityFX asks (-2.58 at a third, -2 at half, -1.58 at two thirds; the layer says the value in the log now, `upscaler: the title's samplers' level bias`, 120 dispatches into a pair of sizes), and D3DMetal applies a sampler's bias: from a sampler heap and from a static sampler, to `Sample` and to `SampleLevel`, as it applies `SampleBias` (`tools/macos/probes/order`, `bias`: a texture whose levels each hold a value of their own, drawn at four texels to a pixel under eight biases, and every level read back is the one asked for). And not a mask the scaler goes without: MetalFX's scaler takes a reactive mask, and D3DMetal's NGX core hands it NGX's bias mask (`DLSS.Input.Bias.Current.Color.Mask`) from macOS 26.1 on (its code: `ngx::reactiveMaskMode`), but the title names no reactive mask and no transparency mask in its dispatches, none in 600 of them in the world, so there is none to hand on.
+
+**The title's settings for people.** Its settings for skin, hair and people's textures are among those the console build has no menu for (`settings.ini`, the part "untested"; the menu's page of that name). What the title holds for each on this console is in the log for every one a start sets: the layer names the title's value beside its own as it puts them in (`the title's first settings apply: ours put in: ... (the title's medium)`).
+
+| Setting | The title's | Offered up to |
+|---|---|---|
+| `subsurface_scatter_quality` (skin) | medium | ultra |
+| `fur_display_quality` | medium | ultra |
+| `hair_gpu_memory_budget`, `hair_simulation_quality` | high | ultra |
+| `people_texture_limit`, `people_props_texture_limit` | ultra | ultra |
+
+With the first four at ultra the title's frames were as many as before (20.5 to 20.9 a second at 1280x720, 17.4 at 1920x1088), in seven starts of a minute in the world with no error of the card's. What they change in the picture could not be told from the character's pose, which is another in every start; they are set because the user asked for the character's detail at its most, not because a gain was seen. (Three more of the title's, one step under their top there, were tried with them and are not kept, having no tie to people that was seen: `tessellation`, `alpha_transmission`, `decal_quality`, with the same frames a second.)
 
 What was not seen: the screen (6.1). The frames saved at 3840x2160 are whole and sharp; how the generated ones are paced there is the user's to say, who had "it's looking great" for the first of these runs. And the Neural Engine refuses a model at every start (`com.apple.appleneuralengine Code=26 ... Bad argument error`, three lines), as MacBox GDK found for a Wine loader with no code signature, which there made the temporal scaler time the card out. Here no run with MetalFX had a timeout; what the missing signature does cost here is in 4.23.
 

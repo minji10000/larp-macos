@@ -118,6 +118,57 @@ static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 /// ([`render_frame_begins`]); without them the request is not raised.
 static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 
+/// Where the title keeps its samplers' level bias (an f32 it sets from its
+/// upscaler's sizes), as an address; 0 where the build's table has none.
+static LEVEL_BIAS_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// `at`: where the title keeps its samplers' level bias (`apps/larp`, from
+/// the build's table).
+pub fn level_bias_at(at: usize) {
+    LEVEL_BIAS_AT.store(at, Relaxed);
+}
+
+/// The level bias an upscaler's input is to be drawn with so that textures
+/// are sampled as the output's size would sample them: log2 of the render
+/// size over the output's, a side of each (-1 at half, -1.58 at a third).
+/// What the upscalers' makers ask for at least; FSR asks one level more.
+fn level_bias_for(render: u32, output: u32) -> f32 {
+    if render == 0 || output == 0 { 0.0 } else { (render as f32 / output as f32).log2() }
+}
+
+/// How many dispatches into a pair of sizes the title's bias is read: it
+/// has set it for them by then.
+const LEVEL_BIAS_AFTER: u32 = 120;
+
+/// Says once for each pair of sizes what the title's samplers' level bias
+/// is, beside what the sizes ask. A picture that is soft under an upscaler
+/// is most often one drawn with too little of it.
+fn say_level_bias(render: [u32; 2], upscale: [u32; 2]) {
+    static SEEN: Mutex<([u32; 4], u32)> = Mutex::new(([0; 4], 0));
+    let at = LEVEL_BIAS_AT.load(Relaxed);
+    if at == 0 {
+        return;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let sizes = [render[0], render[1], upscale[0], upscale[1]];
+    if seen.0 != sizes {
+        *seen = (sizes, 0);
+    }
+    seen.1 = seen.1.saturating_add(1);
+    if seen.1 != LEVEL_BIAS_AFTER {
+        return;
+    }
+    // SAFETY: a float in the title's image, there for as long as the title runs.
+    let bias = unsafe { std::ptr::read_volatile(at as *const f32) };
+    tracing::info!(
+        bias,
+        for_the_sizes = level_bias_for(render[0], upscale[0]),
+        render = format_args!("{}x{}", render[0], render[1]),
+        output = format_args!("{}x{}", upscale[0], upscale[1]),
+        "upscaler: the title's samplers' level bias"
+    );
+}
+
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
 
@@ -1605,6 +1656,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    say_level_bias(render, upscale);
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
@@ -1801,7 +1853,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, level_bias_for, parse_negate_jitter, parse_preset};
+
+    #[test]
+    fn the_level_bias_for_a_render_size_is_the_log_of_its_part_of_the_output() {
+        assert_eq!(level_bias_for(3840, 3840), 0.0);
+        assert_eq!(level_bias_for(1920, 3840), -1.0);
+        assert!((level_bias_for(1280, 3840) + 1.585).abs() < 0.001);
+        assert!((level_bias_for(2560, 3840) + 0.585).abs() < 0.001);
+        // Sizes not known yet ask nothing.
+        assert_eq!(level_bias_for(0, 3840), 0.0);
+        assert_eq!(level_bias_for(1280, 0), 0.0);
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;

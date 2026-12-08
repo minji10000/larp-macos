@@ -534,6 +534,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
+        // What the title's samplers are biased by under the upscaler is said in the log.
+        if let Some(m) = larp_game::hooks::hooks(hash).and_then(|h| h.mip_counts) {
+            dlss::level_bias_at(image.base() + m.mip_bias);
+        }
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
