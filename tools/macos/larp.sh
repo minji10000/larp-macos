@@ -51,18 +51,43 @@ shift "$count"
 
 if [ "${1:-}" = run ]; then
     # The title's output size. Its own is 3840x2160 on Series X, more than
-    # an Apple GPU draws at a playable rate through D3DMetal; 1920x1080 is
+    # an Apple GPU draws at a playable rate through D3DMetal with the
+    # title's own upscaler, which renders two thirds of it; 1920x1080 is
     # where to start from (the sizes build 1.0.2.1 takes are 1280x720,
-    # 1664x936, 1920x1080, 2560x1440 and its own). Set LARP_RESOLUTION to
-    # choose, or LARP_RESOLUTION=title for the title's own.
+    # 1664x936, 1920x1080, 2560x1440 and its own). LARP_RESOLUTION chooses,
+    # LARP_RESOLUTION=title is the title's own; unset, the settings menu's
+    # row counts (F10, Picture, "Resolution": `resolution` in the title's
+    # settings.ini), and 1920x1080 where that says default. With an
+    # upscaler in the title's place (MetalFX, below) the larger sizes are
+    # drawn from as few pixels as the row "Upscaler mode" says.
+    size=""
     case "${LARP_RESOLUTION:-}" in
-        '') export LARP_RESOLUTION=1920x1080 ;;
-        title) unset LARP_RESOLUTION ;;
+        '')
+            for settings in "$LARP_MACOS_HOME"/data/*/settings.ini; do
+                [ -f "$settings" ] || continue
+                size="$(sed -n 's/^ *resolution *= *\([0-9][0-9]*x[0-9][0-9]*\) *$/\1/p' "$settings" | tr -d '\r' | tail -1)"
+            done
+            if [ -z "$size" ]; then
+                export LARP_RESOLUTION=1920x1080
+                size=1920x1080
+            fi ;;
+        title)
+            unset LARP_RESOLUTION
+            size=3840x2160 ;;
+        *) size="$LARP_RESOLUTION" ;;
     esac
     # A title left in the prefix (hung, or its window closed while it ran)
     # keeps its GPU memory; a second one on top can run the Mac out of it.
     "$(dirname "$WINE")/wineserver" -k 2>/dev/null || true
     "$(dirname "$WINE")/wineserver" -w 2>/dev/null || true
+    # A Retina display in its own pixels where the output is wide enough to
+    # need them (`env.sh`).
+    case "$size" in
+        4k | 4K | 2160p) larp_retina 3840 ;;
+        1440p) larp_retina 2560 ;;
+        *x*) larp_retina "${size%%x*}" ;;
+        *) larp_retina 0 ;;
+    esac
     # Host ray tracing is off unless asked for: by D3DM_SUPPORT_DXR=1, or by
     # the settings menu's row (F10, Mac, "Host ray tracing"), which the menu
     # keeps in its file and this script reads, as D3DMetal takes its switch
@@ -97,6 +122,9 @@ if [ "${1:-}" = run ]; then
         # two stand-ins above take the place of what is dropped.
         export LARP_ALLOW_NO_RT="${LARP_ALLOW_NO_RT:-1}"
     fi
+    # DLSS and DLSS frame generation answered by MetalFX, where this Wine
+    # has Apple's NGX core (`env.sh`).
+    larp_metalfx
     # The game pads, as Wine's HID bus is to take them (`env.sh`).
     larp_pads >&2
     # Metal compiles on every core while the layer makes its pipelines

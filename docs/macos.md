@@ -2,7 +2,7 @@
 
 larp is a Windows program. On a Mac it runs as one: the Windows build under **CrossOver's Wine**, its x86-64 code (the title's with it) translated by **Rosetta 2**, and D3D12 provided by Apple's **D3DMetal** on Metal. Nothing of the layer is native macOS code.
 
-> **Status: the title runs and can be played, without its ray-traced lighting.** Build 1.0.2.1 boots, shows its menus, plays its opening scene and its first playable scene, where a run of nine minutes had no GPU error at 28 to 29 fps at 1920x1080 on the Mac below. That is with host ray tracing off, which is how `larp.sh` starts it: what the sun does not reach is then lit by one ambient light of the layer's in place of the title's traced light ([4.17](#417-an-ambient-light-where-no-host-ray-tracing-runs)), flatter than the title's own and without its coloured bounce. With host ray tracing on the picture is right and the GPU faults within minutes, after which macOS ignores what the title submits ([7.1](#71-host-ray-tracing-faults-the-gpu)); the layer then makes its queues again and the title goes on ([4.21](#421-queues-the-system-stops-listening-to-are-made-again): seen twice in one run, on one day), so a fault costs frames where it cost the session. The world's start was not safe either way: of eight runs without host ray tracing, three failed there (7.2), in the two ways 4.21 is for. Of six starts with it since, all six were still running two and a half minutes into the world, one of them on its second set of queues.
+> **Status: the title runs and can be played, at up to 3840x2160 with MetalFX upscaling and generated frames ([4.22](#422-metalfx-in-dlsss-place-generated-frames-and-the-displays-own-pixels)).** Build 1.0.2.1 boots, shows its menus, plays its opening scene and its first playable scene, where a run of nine minutes had no GPU error at 28 to 29 fps at 1920x1080 on the Mac below. That is with host ray tracing off, which is how `larp.sh` starts it: what the sun does not reach is then lit by one ambient light of the layer's in place of the title's traced light ([4.17](#417-an-ambient-light-where-no-host-ray-tracing-runs)), flatter than the title's own and without its coloured bounce. With host ray tracing on the picture is right and the GPU faults within minutes, after which macOS ignores what the title submits ([7.1](#71-host-ray-tracing-faults-the-gpu)); the layer then makes its queues again and the title goes on ([4.21](#421-queues-the-system-stops-listening-to-are-made-again): seen twice in one run, on one day), so a fault costs frames where it cost the session. The world's start was not safe either way: of eight runs without host ray tracing, three failed there (7.2), in the two ways 4.21 is for. Of six starts with it since, all six were still running two and a half minutes into the world, one of them on its second set of queues.
 
 Measured on: MacBook Pro M4 Max (12 performance + 4 efficiency cores, 40 GPU cores, 128 GB), macOS 27.2.1, CrossOver Wine 26.3 (Wine 11.0), D3DMetal 4.0 beta 3.
 
@@ -35,7 +35,7 @@ tools/macos/bench.sh "/path/to/title/game_scarlett_master.exe"   # into the worl
 
 The same and the rest (ray tracing on, stopping a run, reading its log, the fault tools, a pull of upstream), each with what it does: [macos-commands.md](macos-commands.md).
 
-`larp.sh` keeps what a run makes outside the checkout, under `~/Library/Application Support/larp-macos` (`LARP_MACOS_HOME`): the Wine prefix, `cache/` (translated shaders, compiled pipelines) and `data/` (saves, settings). It starts a title at `LARP_RESOLUTION=1920x1080` unless you set one (`title` for the title's own 3840x2160), keeps the Mac awake for the run, and ends a title left over in the prefix first.
+`larp.sh` keeps what a run makes outside the checkout, under `~/Library/Application Support/larp-macos` (`LARP_MACOS_HOME`): the Wine prefix, `cache/` (translated shaders, compiled pipelines) and `data/` (saves, settings). It starts a title at the output size of the settings menu's row "Resolution" (`F10`), at 1920x1080 where that says default, and at `LARP_RESOLUTION` where you set one (`title` for the title's own 3840x2160); it offers Apple's NGX core to Wine so that the menu's upscaler rows work (4.22), keeps the Mac awake for the run, and ends a title left over in the prefix first.
 
 Results on the Mac above:
 
@@ -252,6 +252,31 @@ A probe for the state did not get there (`tools/macos/probes/order`, `stopped`):
 
 `LARP_QUEUES_RENEW=0` leaves the queues alone and sends no pulse; `1` asks for both on any host.
 
+### 4.22 MetalFX in DLSS's place, generated frames, and the display's own pixels
+
+The title's own upscaler renders two thirds of the output size, and the layer's settings menu offers others in its place (DLSS, FSR, DittoSR) with frame generation on top. On a Mac none of them was there (`DLSS not there: no NGX core (_nvngx.dll, nvngx.dll)`), so the menu's rows for them did nothing, and a larger output meant more pixels drawn.
+
+**The NGX core is Apple's.** D3DMetal ships a library that answers NVIDIA's NGX calls with MetalFX: DLSS with the temporal scaler. A Wine with D3DMetal copied over its `lib` (section 1) has it as `nvngx-on-metalfx.dll`, and what its prefixes hold as `nvngx.dll` is Wine's placeholder of a kilobyte for a library it has not got. Loaded under its own name the library leaves again at once (`Loaded ... nvngx-on-metalfx.dll`, `Unloaded` in the same breath, with `WINEDEBUG=+loaddll`); it sets itself up only as `nvngx.dll`, which is also the name the layer looks for. So `larp.sh` offers both halves to Wine under that name from a folder of its own (`WINEDLLPATH`: `wine-dlls` under `LARP_MACOS_HOME`, the Windows half a copy, the Unix half a link to D3DMetal's shared library, as the Wine's own is) and sets `D3DM_ENABLE_METALFX=1` (`tools/macos/env.sh`, `larp_metalfx`). Nothing of the Wine is changed, and `D3DM_ENABLE_METALFX=0` leaves it all out. The layer then says `DLSS: NGX core nvngx.dll, ..., parameter maps with overloads in reverse order`, the title's upscaler context is answered by DLSS's feature (`DLSS: feature made render=1280x720 output=3840x2160`), and the menu's rows "Upscaler" and "Upscaler mode" do what they say.
+
+**Generated frames.** With an upscaler there, the layer's own frame generator (MVFG, any card) is offered, and it runs on this route: one to five pictures between two of the title's. NGX's frame generation is not offered: D3DMetal has its parameters and MetalFX's frame interpolator behind them, but its capability map says nothing under `FrameGeneration.Available` here; why was not looked into.
+
+**The display's own pixels.** Wine's Mac driver counts a Retina display in points unless its `RetinaMode` is set: the built-in display of a 16-inch MacBook Pro is then 1728x1117, any wider picture is scaled down to that by the layer and doubled again by macOS, and nothing above 1728 pixels across was ever seen, whatever the output size. With `RetinaMode` the display is its 3456x2234 pixels (`swap chain 3840x2160 on a 3456x2234 monitor`), and a window of 1920x1080 is half as large on the screen as before. So `larp.sh` sets the mode by the output's width, on from 2560 pixels and off below (`larp_retina`; `LARP_RETINA=1` or `0` fixes it), and writes it into the prefix only when it changes.
+
+**The output size is the menu's.** `larp.sh` put `LARP_RESOLUTION=1920x1080` into every start, which goes before the menu's row "Resolution". It now does so only where the title's `settings.ini` says `default`; a size chosen in the menu counts at the next start.
+
+Measured on the house's deck, left alone for forty seconds after the world came, at 5,100 to 5,700 draws a frame (2026-12-08, upstream 9b3d8db9, host ray tracing with the three programs of 7.1 missing; the title's frames, and what the generator shows of them):
+
+| Output | Upscaler, render size | Generated | The title's frames | Shown |
+|---|---|---|---|---|
+| 1920x1080 | the title's own, 1280x720 | none | 21.6 fps | 21.6 |
+| 3840x2160 | MetalFX, ultra performance, 1280x720 | none | 21.0 to 21.9 fps | 21 to 22 |
+| 3840x2160 | the same | 1 to each (2x) | 20.4 to 20.9 fps | about 41 |
+| 3840x2160 | the same | 3 to each (4x) | 19.7 to 20.3 fps, 21.0 to 21.3 in a second run | about 80 to 84 |
+
+So four times the output's pixels cost nothing against the title's own upscaler at the same render size, and a generated picture at that size costs about a fifth of a frame a second. In play, not the same scene: the street outside by night at 3840x2160 with 2x, 16 to 19 fps of the title's at 6,300 to 8,600 draws; the house's inside at 1920x1080, performance (960x544) and 2x, 24 to 28 fps at 2,600 to 4,200 draws.
+
+What was not seen: the screen (6.1). The frames saved at 3840x2160 are whole and sharp; how the generated ones look and are paced there is the user's to say, who had "it's looking great" for the first of these runs. And the Neural Engine refuses a model of MetalFX's at every start (`com.apple.appleneuralengine Code=26 ... Bad argument error`, three lines), as MacBox GDK found for a Wine loader with no code signature, which there made the temporal scaler time the card out: here seven runs with it had no timeout at all, so the loader was left as it is.
+
 ## 5. Switches
 
 | Variable | Default | |
@@ -260,7 +285,9 @@ A probe for the state did not get there (`tools/macos/probes/order`, `stopped`):
 | `LARP_PATCH_ZERO_LOOPS` | on under Rosetta | `0` leaves the zeroing loops of 4.3 to the exception; `1` replaces them on any host |
 | `LARP_IDLE_THREADS` | unset | `1` passes a title thread's idle priority on (4.4) |
 | `LARP_UNKNOWN_BUILD` | unset | `1` runs a title the layer has no tables for; only for the stand-in title of `smoke.sh` |
-| `LARP_RESOLUTION` | `1920x1080` in `larp.sh` | the title's output size; `title` for its own |
+| `LARP_RESOLUTION` | the settings menu's row, else `1920x1080`, in `larp.sh` | the title's output size; `title` for its own (4.22) |
+| `LARP_RETINA` | by the output's width in `larp.sh` | `1`: Wine's Mac driver shows a Retina display in its own pixels, `0`: in points; unset, in pixels from an output 2,560 wide (4.22) |
+| `D3DM_ENABLE_METALFX` | `1` in `larp.sh` where the Wine has Apple's NGX core | Apple's switch for DLSS answered by MetalFX; `0`: `larp.sh` does not offer the core to Wine, and the layer finds no DLSS (4.22) |
 | `LARP_METAL_COMPILE` | `max` in `larp.sh` | `off` leaves Metal's compile concurrency alone, `observe` only reports it (4.8) |
 | `D3DM_SUPPORT_DXR` | `0` in `larp.sh`, or the menu's row | Apple's switch for host ray tracing: `1` turns it on (the title's lighting as it should be, and the faults of 7.1; the three programs that bring most of them miss unless `LARP_RT_MISS=0` says to trace them too). Unset, `larp.sh` takes the settings menu's row "Host ray tracing" (4.20) |
 | `LARP_RT_MISS` | by host | which of the title's rays miss in the layer's own programs: unset, the reflections' without host ray tracing and `faulting` (the three programs of 7.1) with it (4.19, 4.20) |
@@ -451,7 +478,7 @@ VIctory-macOS, whose translator and GPU host share ancestry with this layer's, d
 - Submissions racing a new view heap's fill lost their views.
 - Buffer views are by element (section 3): whether D3DMetal takes one that ends past a buffer's first 4 GiB, as vkd3d-proton does and Microsoft's runtime does not, is not known.
 - Reserved (tiled) buffers stay off under Wine (`LARP_WINE_NO_SPARSE`), as on Linux; D3DMetal reports tier 2 and they may work.
-- Controllers (Wine's bus and SDL), the window and full screen, audio, and the upscalers' Windows libraries (MetalFX behind D3DMetal's DLSS interface, `D3DM_ENABLE_METALFX`, would let the title render smaller for the same output).
+- Controllers (Wine's bus and SDL), the window and full screen, audio. (MetalFX behind D3DMetal's DLSS interface is in use since 4.22; NGX's frame generation there, and AMD's FSR libraries, were not tried.)
 - Play past the first scene.
 
 ## 9. What the other Mac ports of this layer found

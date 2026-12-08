@@ -171,6 +171,59 @@ export ROSETTA_ADVERTISE_AVX="${ROSETTA_ADVERTISE_AVX:-1}"
 # trips, where this Wine has them (CrossOver's does).
 export WINEMSYNC="${WINEMSYNC:-1}"
 
+# A Retina display as Wine's Mac driver shows it. Unless its RetinaMode says
+# otherwise the driver counts in points: the built-in display of a 16-inch
+# MacBook Pro is then 1728x1117, a picture wider than that is scaled down to
+# it by the layer and doubled again by macOS, and nothing above 1728 pixels
+# across is ever seen. With RetinaMode the display is its 3456x2234 pixels:
+# an output of 2560x1440 is shown pixel for pixel and one of 3840x2160
+# scaled down once, and a window of 1920x1080 is half as large on the
+# screen as before. So the mode follows the output's width, `$1`: on from
+# 2560 pixels, off below; LARP_RETINA=1 or 0 fixes it. Written into the
+# prefix named by WINEPREFIX only when it changes, with the prefix at rest.
+larp_retina() {
+    case "${LARP_RETINA:-auto}" in
+        1) want=y ;;
+        0) want=n ;;
+        *) if [ "${1:-0}" -ge 2560 ] 2> /dev/null; then want=y; else want=n; fi ;;
+    esac
+    reg="$WINEPREFIX/user.reg"
+    [ -f "$reg" ] || return 0
+    now="$(awk '/^\[Software\\\\Wine\\\\Mac Driver\]/ { on = 1; next } /^\[/ { on = 0 } on && /^"RetinaMode"=/ { v = $0 } END { print v }' "$reg" \
+        | sed 's/.*="\(.\).*/\1/' | tr 'YN' 'yn')"
+    [ "${now:-n}" != "$want" ] || return 0
+    "$WINE" reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /d "$want" /f > /dev/null 2>&1 || true
+    "$(dirname "$WINE")/wineserver" -w 2> /dev/null || true
+}
+
+# Apple's NGX core, which answers NVIDIA's DLSS calls with MetalFX (the
+# temporal scaler for DLSS, the frame interpolator for DLSS frame
+# generation; docs/macos.md). A Wine with D3DMetal copied over its `lib` has
+# it as `nvngx-on-metalfx.dll`, and it sets itself up only under the name
+# `nvngx.dll`: loaded under its own it leaves again at once, and `nvngx.dll`
+# is the name the layer and every title look for NGX under. So both halves
+# are offered to Wine under that name from a folder of ours (WINEDLLPATH):
+# the Windows half as a copy, the Unix half as a link to D3DMetal's shared
+# library, which is what the Wine's own `nvngx-on-metalfx.so` is. Nothing of
+# the Wine is changed. Called by `larp.sh` for a run; D3DM_ENABLE_METALFX=0,
+# Apple's switch for it, leaves all of it out.
+larp_metalfx() {
+    [ "${D3DM_ENABLE_METALFX:-1}" != 0 ] || return 0
+    lib="$(cd "$(dirname "$WINE")/../lib" 2> /dev/null && pwd)" || return 0
+    core="$lib/wine/x86_64-windows/nvngx-on-metalfx.dll"
+    shared="$lib/external/libd3dshared.dylib"
+    [ -f "$core" ] && [ -f "$shared" ] || return 0
+    # (A Wine that has the core under NVIDIA's name needs no folder of ours.)
+    if [ ! -f "$lib/wine/x86_64-windows/nvngx.dll" ]; then
+        dlls="$LARP_MACOS_HOME/wine-dlls"
+        mkdir -p "$dlls/x86_64-windows" "$dlls/x86_64-unix"
+        /usr/bin/cmp -s "$core" "$dlls/x86_64-windows/nvngx.dll" || cp -f "$core" "$dlls/x86_64-windows/nvngx.dll"
+        [ "$(readlink "$dlls/x86_64-unix/nvngx.so" 2> /dev/null)" = "$shared" ] || ln -sf "$shared" "$dlls/x86_64-unix/nvngx.so"
+        export WINEDLLPATH="$dlls${WINEDLLPATH:+:$WINEDLLPATH}"
+    fi
+    export D3DM_ENABLE_METALFX=1
+}
+
 # Microsoft's HLSL compiler in place of Wine's, once `get-d3dcompiler.sh` has
 # fetched it: put into the prefix named by WINEPREFIX (made first if it is
 # not there yet) and asked for by name. Called by the scripts once their
