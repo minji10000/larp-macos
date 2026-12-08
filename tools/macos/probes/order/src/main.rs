@@ -15,6 +15,10 @@
 //!       the same through a root view; ORDERTEST_DXIL=<folder> takes probe.dxil and put.dxil
 //!       (the two programs of `ROOTS` compiled to DXIL) in place of DXBC
 //!
+//!   wine .../order.exe stopped [tries] [seconds]
+//!       draws macOS ends as hangs until their queue runs nothing more: does a queue made
+//!       before then run work, and one made after?
+//!
 //!   wine .../order.exe kill <seconds> <loops> <groups> <dispatches a list> <barriers 0..3> <other queues>
 //!       compute passes of chosen length while other queues of the process make the card
 //!       go from one to another: is every one finished, and how long does a list take?
@@ -234,6 +238,212 @@ fn main() {
             for (n, (name, defined)) in what.iter().enumerate() {
                 println!("{name:>24} = {:<12} {:#010x}   (D3D12: {defined})", f32::from_bits(words[n]), words[n]);
             }
+            return;
+        }
+
+        // Does a queue macOS has stopped listening to take the rest of the process with it?
+        // `stopped [tries] [seconds]`: draws whose every pixel runs for seconds, which macOS ends
+        // as hangs, each in a submission that ends with a mark (a copy of the submission's
+        // number from upload memory to read-back memory), until the mark alone does not land
+        // on that queue either. Then the mark on a second direct queue made before all of it,
+        // on a queue made now, and a short draw on the new queue.
+        if std::env::args().nth(1).as_deref() == Some("stopped") {
+            let arg = |n: usize, or: u32| std::env::args().nth(n).and_then(|v| v.parse().ok()).unwrap_or(or);
+            let (tries, seconds) = (arg(2, 64), arg(3, 4));
+            const DRAW: &str = r#"
+cbuffer C : register(b0) { uint passes; uint tag; };
+float4 vs(uint id : SV_VertexID) : SV_Position { return float4(float2((id << 1) & 2, id & 2) * 2.0 - 1.0, 0.0, 1.0); }
+float4 ps(float4 p : SV_Position) : SV_Target {
+    uint v = (uint)p.x * 7919u + (uint)p.y + tag;
+    for (uint i = 0; i < passes; i++) v = v * 1664525u + 1013904223u;
+    return float4((v & 255u) / 255.0, 0.0, 0.0, 1.0);
+}
+"#;
+            let blob = |entry: PCSTR, target: PCSTR| {
+                let mut code = None;
+                let mut errors = None;
+                let done = D3DCompile(DRAW.as_ptr().cast(), DRAW.len(), s!("stopped"), None, None, entry, target, 0, 0, &mut code, Some(&mut errors));
+                if let Err(e) = done {
+                    let text = errors.map(|b: ID3DBlob| String::from_utf8_lossy(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())).into_owned());
+                    panic!("the shader did not compile: {e} {text:?}");
+                }
+                code.unwrap()
+            };
+            let (vs, ps) = (blob(s!("vs"), s!("vs_5_1")), blob(s!("ps"), s!("ps_5_1")));
+            let bytes = |b: &ID3DBlob| D3D12_SHADER_BYTECODE { pShaderBytecode: b.GetBufferPointer(), BytecodeLength: b.GetBufferSize() };
+            let params = [D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 2 } },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            }];
+            let desc = D3D12_ROOT_SIGNATURE_DESC { NumParameters: 1, pParameters: params.as_ptr(), ..Default::default() };
+            let mut signature: Option<ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut signature, None).expect("a root signature");
+            let signature = signature.unwrap();
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, std::slice::from_raw_parts(signature.GetBufferPointer().cast::<u8>(), signature.GetBufferSize())).unwrap();
+            let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: bytes(&vs),
+                PS: bytes(&ps),
+                SampleMask: u32::MAX,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            desc.RTVFormats[0] = format;
+            desc.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xf;
+            desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+            desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            let pso: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc).expect("the draw's pipeline");
+            let (width, height) = (512u32, 256u32);
+            let texture = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(width),
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut target: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &texture,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut target,
+                )
+                .expect("a target");
+            let target = target.unwrap();
+            let views: ID3D12DescriptorHeap =
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() }).unwrap();
+            let view = views.GetCPUDescriptorHandleForHeapStart();
+            device.CreateRenderTargetView(&target, None, view);
+            // The mark: a list that copies the number the CPU wrote last.
+            let number = buffer(&device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let seen = buffer(&device, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+            let mut number_at = std::ptr::null_mut();
+            number.Map(0, None, Some(&mut number_at)).unwrap();
+            let (_mark_allocator, mark) = gpu.list();
+            mark.Reset(&_mark_allocator, None).unwrap();
+            mark.CopyBufferRegion(&seen, 0, &number, 0, 8);
+            mark.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut submitted = 0u64;
+            // A submission on `queue`: the draw of `passes` (none: the mark alone), then the
+            // mark. Whether the mark landed, how long the queue took, whether its fence came.
+            let mut submit = |queue: &ID3D12CommandQueue, passes: Option<u32>| -> (bool, f64, bool) {
+                submitted += 1;
+                number_at.cast::<u64>().write_volatile(submitted);
+                let mut lists: Vec<Option<ID3D12CommandList>> = Vec::new();
+                let drawn = passes.map(|passes| {
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                    l.SetPipelineState(&pso);
+                    l.SetGraphicsRootSignature(&root);
+                    l.SetGraphicsRoot32BitConstants(0, 2, [passes, submitted as u32].as_ptr().cast(), 0);
+                    l.OMSetRenderTargets(1, Some(&view), false, None);
+                    l.RSSetViewports(&[D3D12_VIEWPORT { Width: width as f32, Height: height as f32, MaxDepth: 1.0, ..Default::default() }]);
+                    l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
+                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    l.DrawInstanced(3, 1, 0, 0);
+                    l.Close().unwrap();
+                    (allocator, l)
+                });
+                if let Some((_, l)) = &drawn {
+                    lists.push(Some(l.cast().unwrap()));
+                }
+                lists.push(Some(mark.cast().unwrap()));
+                let began = std::time::Instant::now();
+                // One list a call, as the layer sends them on a Mac.
+                for list in &lists {
+                    queue.ExecuteCommandLists(std::slice::from_ref(list));
+                }
+                queue.Signal(&fence, submitted).unwrap();
+                let mut came = true;
+                while fence.GetCompletedValue() < submitted {
+                    if began.elapsed().as_secs() >= 30 {
+                        came = false;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                }
+                let ms = began.elapsed().as_secs_f64() * 1e3;
+                let mut at = std::ptr::null_mut();
+                seen.Map(0, None, Some(&mut at)).unwrap();
+                let landed = at.cast::<u64>().read_volatile() == submitted;
+                seen.Unmap(0, None);
+                (landed, ms, came)
+            };
+            let first = gpu.queue.clone();
+            let second: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            println!("the mark alone: first queue {:?}, second queue {:?}", submit(&first, None), submit(&second, None));
+            // A first draw, not timed (the pipeline is compiled in it), then passes a
+            // millisecond from a draw of 20 ms or more.
+            submit(&first, Some(1));
+            let mut n = 1024u32;
+            let per_ms = loop {
+                let (landed, ms, _) = submit(&first, Some(n));
+                assert!(landed, "a short draw runs to its mark");
+                if ms >= 20.0 {
+                    break f64::from(n) / ms;
+                }
+                n *= 2;
+            };
+            let long = (per_ms * 1000.0 * f64::from(seconds)).min(f64::from(u32::MAX)) as u32;
+            println!("{per_ms:.0} passes a millisecond over {width}x{height} pixels; the long draw makes {long}");
+            let mut stopped = None;
+            for attempt in 1..=tries {
+                let (landed, ms, came) = submit(&first, Some(long));
+                let alone = submit(&first, None);
+                println!(
+                    "long draw {attempt}: its mark {}, {ms:.0} ms, its fence {}; the mark alone after it: {}",
+                    if landed { "landed" } else { "did not land" },
+                    if came { "came" } else { "did not come in 30 s" },
+                    if alone.0 { "landed" } else { "DID NOT LAND" },
+                );
+                if !alone.0 {
+                    stopped = Some(attempt);
+                    break;
+                }
+            }
+            let Some(after) = stopped else {
+                println!("the first queue ran the mark after each of {tries} long draws: not stopped");
+                return;
+            };
+            println!("the first queue runs nothing after {after} long draws; the device says {:?}", device.GetDeviceRemovedReason());
+            let say = |what: &str, (landed, ms, came): (bool, f64, bool)| {
+                println!("{what}: the mark {}, {ms:.1} ms, the fence {}", if landed { "landed" } else { "DID NOT LAND" }, if came { "came" } else { "did not come" });
+            };
+            say("the first queue again", submit(&first, None));
+            say("the second queue, made before", submit(&second, None));
+            say("the second queue, a short draw", submit(&second, Some(n)));
+            let third: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            say("a third queue, made now", submit(&third, None));
+            say("the third queue, a short draw", submit(&third, Some(n)));
+            say("the first queue once more", submit(&first, None));
+            // And the same again on the third: is every queue given the same patience?
+            let mut again = None;
+            for attempt in 1..=tries {
+                let (landed, ms, _) = submit(&third, Some(long));
+                let alone = submit(&third, None);
+                println!("third queue, long draw {attempt}: its mark {}, {ms:.0} ms; the mark alone after it: {}", if landed { "landed" } else { "did not land" }, if alone.0 { "landed" } else { "DID NOT LAND" });
+                if !alone.0 {
+                    again = Some(attempt);
+                    break;
+                }
+            }
+            println!("the third queue stopped after {again:?} long draws");
+            let fourth: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            say("a fourth queue, made now", submit(&fourth, None));
+            say("the second queue, made before", submit(&second, None));
             return;
         }
 
