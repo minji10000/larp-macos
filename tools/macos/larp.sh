@@ -115,14 +115,21 @@ if [ "${1:-}" = run ]; then
     if [ -n "${LARP_INSERT_LIBRARIES:-}" ]; then
         export DYLD_INSERT_LIBRARIES="$LARP_INSERT_LIBRARIES${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
     fi
+    # Two helpers live as long as the title: this process, which becomes
+    # Wine and stays the title's (`exec` below). Each watches it by its
+    # number and is deaf to a hangup, which the terminal sends to everything
+    # started from it when its window is closed: the title lives on then,
+    # and a helper that did not was gone for the rest of the run (seen: a
+    # title with no caffeinate and no pad watcher beside it, its pad not
+    # found).
     # Keep the Mac and its display awake: macOS throttles a program whose
     # window is hidden by display sleep (App Nap), and a first run compiles
-    # pipelines for a long while with nobody at the keyboard. caffeinate
-    # watches this process, which becomes Wine: started through caffeinate,
-    # Wine would lose DYLD_INSERT_LIBRARIES, which macOS hands on through no
-    # program of its own.
+    # pipelines for a long while with nobody at the keyboard. (Beside Wine,
+    # not around it: started through caffeinate, Wine would lose
+    # DYLD_INSERT_LIBRARIES, which macOS hands on through no program of its
+    # own.)
     if [ "${LARP_CAFFEINATE:-1}" != 0 ] && [ -x /usr/bin/caffeinate ]; then
-        /usr/bin/caffeinate -dim -w $$ &
+        (trap '' HUP; exec /usr/bin/caffeinate -dim -w $$) > /dev/null 2>&1 &
     fi
     # A pad that speaks only the Xbox protocol is in that mode again each
     # time it is plugged in: for as long as this process (Wine, from here)
@@ -133,7 +140,7 @@ if [ "${1:-}" = run ]; then
     # one of another architecture ends a program of the Mac's before it
     # starts.)
     if [ -n "$LARP_PAD_WAKE_TOOL" ] && [ "${LARP_PAD_WAKE:-1}" != 0 ]; then
-        DYLD_INSERT_LIBRARIES= "$LARP_PAD_WAKE_TOOL" --watch $$ >&2 &
+        (trap '' HUP; DYLD_INSERT_LIBRARIES= exec "$LARP_PAD_WAKE_TOOL" --watch $$) >&2 &
     fi
 fi
 exec "$WINE" "$larp" "$@"
