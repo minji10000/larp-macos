@@ -29,7 +29,7 @@ The first start after a pull that changed the shader translator translates and c
 
 With host ray tracing the title's own lighting, shadows and reflections are drawn, and the GPU faults after some minutes ([macos.md, 7.1](macos.md#71-host-ray-tracing-faults-the-gpu)). None of these is a way to play yet.
 
-Without a command line: `F10` in the game, tab **Mac**. The tab is in the menu's new look: in the classic panel (tabs Picture, Controls, Untested) go to the end of the Picture page, pick "Menu style" and confirm; `M` switches back. "Host ray tracing" there is kept for the next start; with it on, the same tab has a row for each family of rays (reflections, light probes, sun shadows, ...) that switches the family between traced and miss at once, with no restart ([macos.md, 4.20](macos.md#420-rays-switched-while-the-title-runs-and-the-menus-mac-tab)). A variable given on the command line goes first, and its row then shows as fixed.
+Without a command line: `F10` in the game, tab **Mac**, the second one. The tab is in the menu's new look, which on a Mac is what the menu opens in; if you see the classic panel instead (tabs Picture, Controls, Untested), `M` switches, or the row "Menu style" at the end of its Picture page. "Host ray tracing" there is kept for the next start; with it on, the same tab has a row for each family of rays (reflections, light probes, sun shadows, ...) that switches the family between traced and miss at once, with no restart ([macos.md, 4.20](macos.md#420-rays-switched-while-the-title-runs-and-the-menus-mac-tab)). A variable given on the command line goes first, and its row then shows as fixed.
 
 | Command | What it does |
 |---|---|
