@@ -1135,6 +1135,23 @@ struct Pictures {
     over_for: Vec<(u64, u32, i32)>,
 }
 
+/// One of our pictures read back for a look (`crate::capture::ours`): kept
+/// until the list that copied it has run, and saved when it is let go.
+struct Saved {
+    name: String,
+    buffer: ID3D12Resource,
+    footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+}
+
+// SAFETY: a D3D12 buffer, free-threaded, and plain values.
+unsafe impl Send for Saved {}
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        crate::capture::save_read_back_as(&self.name, &self.buffer, &self.footprint);
+    }
+}
+
 /// What a generator's feature is made for: one is made again when any of
 /// it changes.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1414,7 +1431,14 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        // The picture read back for a look, where that was asked for
+        // (`crate::capture::ours`): saved when the list has run.
+        let asked = crate::capture::ours();
+        let mut read = None;
         let ran = self.run(host, CARD_SHOWN, |list, _| {
+            if asked.is_some() {
+                read = crate::capture::read_back(&host.device, list, source);
+            }
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1450,6 +1474,13 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        if let (Some(n), Some((buffer, footprint)), true) = (asked, read, ran) {
+            let what = match shown {
+                Shown::Kept => "title".to_owned(),
+                Shown::Generated(i) => format!("generated-{}", i + 1),
+            };
+            self.retire(Box::new(Saved { name: format!("ours-{n:02}-{what}"), buffer, footprint }));
         }
         if ran {
             self.present();

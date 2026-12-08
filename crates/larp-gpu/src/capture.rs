@@ -256,12 +256,8 @@ pub(crate) fn wanted(n: u64) -> bool {
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
-/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
-}
-
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
+/// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as `<name>.png`
+/// (`frame-<n>` for a frame of the title's), at half size. The rows
 /// are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
@@ -410,12 +406,82 @@ fn read_back_of(
     }
 }
 
+/// Whether a picture the frame generator is about to show is to be saved
+/// (`crate::dlssfg`), and as which of an asking's: the pictures it shows
+/// are not the title's, so no captured frame holds them, and a frame that
+/// is captured is one the generator steps aside for. A file named `ours`
+/// in the capture folder asks (looked for twice a second, and removed): the
+/// next [`OURS`] pictures shown are saved, the generated ones and the
+/// title's own between them, as `ours-<n>-<what>.png` in the order shown.
+/// Where the screen cannot be looked at (docs/macos.md), three of them in a
+/// row say whether a generated picture lies between its neighbours.
+pub(crate) fn ours() -> Option<u32> {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+    static LEFT: AtomicU32 = AtomicU32::new(0);
+    static LOOKED: AtomicU64 = AtomicU64::new(0);
+    static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let folder = folder()?;
+    let left = LEFT.load(Relaxed);
+    let asked = left == 0 && {
+        // The file is looked for no more often than every half second.
+        let now = STARTED.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 / 500;
+        LOOKED.swap(now, Relaxed) != now && std::fs::remove_file(folder.join("ours")).is_ok()
+    };
+    let (picture, left) = ours_step(left, asked);
+    LEFT.store(left, Relaxed);
+    picture
+}
+
+/// The pictures saved for one asking of [`ours`].
+const OURS: u32 = 12;
+
+/// One picture shown, with `left` of an asking still to save and `asked`
+/// saying that a new asking was found: the number the picture is saved
+/// under, if it is, and what is left after it.
+fn ours_step(left: u32, asked: bool) -> (Option<u32>, u32) {
+    match (left, asked) {
+        (0, false) => (None, 0),
+        (0, true) => (Some(0), OURS - 1),
+        (left, _) => (Some(OURS - left), left - 1),
+    }
+}
+
+#[cfg(test)]
+mod ours_tests {
+    use super::{OURS, ours_step};
+
+    /// An asking saves the next [`OURS`] pictures, numbered in the order
+    /// shown, and nothing after them until the next asking.
+    #[test]
+    fn an_asking_saves_the_next_pictures_in_order() {
+        assert_eq!(ours_step(0, false), (None, 0), "nothing asked");
+        let mut left = 0;
+        let mut saved = Vec::new();
+        let mut asked = true;
+        for _ in 0..OURS + 3 {
+            let (picture, after) = ours_step(left, asked);
+            saved.extend(picture);
+            left = after;
+            asked = false;
+        }
+        assert_eq!(saved, (0..OURS).collect::<Vec<_>>());
+        assert_eq!(left, 0);
+        // An asking found while one is being saved does not start it over.
+        assert_eq!(ours_step(5, true), (Some(OURS - 5), 4));
+    }
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
+    save_read_back_as(&format!("frame-{frame}"), buffer, footprint);
+}
+
+/// [`save_read_back`] under a name of the caller's.
+pub(crate) fn save_read_back_as(name: &str, buffer: &ID3D12Resource, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
     let f = footprint.Footprint;
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
@@ -434,7 +500,7 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        save_as(name, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
     }
 }

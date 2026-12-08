@@ -15,6 +15,10 @@
 //!       the same through a root view; ORDERTEST_DXIL=<folder> takes probe.dxil and put.dxil
 //!       (the two programs of `ROOTS` compiled to DXIL) in place of DXBC
 //!
+//!   wine .../order.exe ngx [feature]
+//!       what the host's NGX core says it has (on a Mac: Apple's, on MetalFX), and whether it
+//!       makes DLSS (1), frame generation (11) and ray reconstruction (13) on this device
+//!
 //!   wine .../order.exe stopped [tries] [seconds]
 //!       draws macOS ends as hangs until their queue runs nothing more: does a queue made
 //!       before then run work, and one made after?
@@ -237,6 +241,109 @@ fn main() {
             ];
             for (n, (name, defined)) in what.iter().enumerate() {
                 println!("{name:>24} = {:<12} {:#010x}   (D3D12: {defined})", f32::from_bits(words[n]), words[n]);
+            }
+            return;
+        }
+
+        // What the NGX core of this host says it has, and whether it makes a feature it does not
+        // name. On a Mac the core is Apple's (`nvngx.dll`: D3DMetal's, which answers with MetalFX;
+        // `tools/macos/larp.sh` offers it to Wine and sets D3DM_ENABLE_METALFX=1, and this mode
+        // needs the same WINEDLLPATH). `ngx [feature]`: the capability map's entries by every
+        // getter, then a feature made on a list of this device: 1 DLSS, 11 frame generation,
+        // 13 ray reconstruction (all three unless one is named).
+        if std::env::args().nth(1).as_deref() == Some("ngx") {
+            use std::ffi::{CStr, c_void};
+            use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+            use windows::core::w;
+            type Params = *mut *const usize;
+            #[repr(C)]
+            struct CommonInfo {
+                paths: *const *const u16,
+                path_count: u32,
+                internal: *mut c_void,
+                log: Option<unsafe extern "C" fn(*const u8, u32, i32)>,
+                log_level: u32,
+                other_sinks_off: bool,
+            }
+            unsafe extern "C" fn said(message: *const u8, level: u32, feature: i32) {
+                let text = unsafe { CStr::from_ptr(message.cast()) }.to_string_lossy();
+                println!("  NGX says (level {level}, feature {feature}): {}", text.trim_end());
+            }
+            let module = LoadLibraryW(w!("nvngx.dll")).expect("nvngx.dll: the NGX core (on a Mac: WINEDLLPATH as tools/macos/larp.sh sets it, D3DM_ENABLE_METALFX=1)");
+            let export = |name: PCSTR| GetProcAddress(module, name).unwrap_or_else(|| panic!("the core has no {}", name.to_string().unwrap())) as usize;
+            let init: unsafe extern "C" fn(*const u8, i32, *const u8, *const u16, *mut c_void, u32, *const CommonInfo) -> u32 =
+                std::mem::transmute(export(s!("NVSDK_NGX_D3D12_Init_ProjectID")));
+            let capability: unsafe extern "C" fn(*mut Params) -> u32 = std::mem::transmute(export(s!("NVSDK_NGX_D3D12_GetCapabilityParameters")));
+            let allocate: unsafe extern "C" fn(*mut Params) -> u32 = std::mem::transmute(export(s!("NVSDK_NGX_D3D12_AllocateParameters")));
+            let destroy: unsafe extern "C" fn(Params) -> u32 = std::mem::transmute(export(s!("NVSDK_NGX_D3D12_DestroyParameters")));
+            let create: unsafe extern "C" fn(*mut c_void, i32, Params, *mut *mut c_void) -> u32 = std::mem::transmute(export(s!("NVSDK_NGX_D3D12_CreateFeature")));
+            let release: unsafe extern "C" fn(*mut c_void) -> u32 = std::mem::transmute(export(s!("NVSDK_NGX_D3D12_ReleaseFeature")));
+            let info = CommonInfo { paths: std::ptr::null(), path_count: 0, internal: std::ptr::null_mut(), log: Some(said), log_level: 2, other_sinks_off: false };
+            let data: Vec<u16> = std::env::temp_dir().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+            let result = init(c"6e0c1f52-5b0a-4c1e-9d63-2f1a7c9b4d10".as_ptr().cast(), 0, c"1.0".as_ptr().cast(), data.as_ptr(), device.as_raw(), 0x15, &info);
+            println!("init: {result:#x} (1 is success)");
+            // The map's virtual functions, with MSVC's order of overloads: Set for pointer, D3D12,
+            // D3D11, i32, u32, f64, f32, u64 at 0..8, the same eight Get at 8..16.
+            let slot = |map: Params, n: usize| *(*map).add(n);
+            let get = |map: Params, n: usize, name: &CStr| -> Option<u64> {
+                let f: unsafe extern "C" fn(Params, *const u8, *mut u64) -> u32 = std::mem::transmute(slot(map, n));
+                let mut out = 0u64;
+                (f(map, name.as_ptr().cast(), &mut out) == 1).then_some(out)
+            };
+            let set_u32 = |map: Params, name: &CStr, value: u32| {
+                let f: unsafe extern "C" fn(Params, *const u8, u32) = std::mem::transmute(slot(map, 4));
+                f(map, name.as_ptr().cast(), value);
+            };
+            let mut caps: Params = std::ptr::null_mut();
+            let result = capability(&mut caps);
+            println!("capability parameters: {result:#x}");
+            if !caps.is_null() {
+                let names = [
+                    c"SuperSampling.Available", c"SuperSampling.FeatureInitResult", c"SuperSampling.NeedsUpdatedDriver", c"SuperSampling.MinDriverVersionMajor",
+                    c"FrameGeneration.Available", c"FrameGeneration.FeatureInitResult", c"FrameGeneration.NeedsUpdatedDriver", c"FrameGeneration.MinDriverVersionMajor",
+                    c"DLSSG.MustCallEval", c"DLSSG.BurstCaptureRunning", c"DLSSG.MultiFrameCountMax",
+                    c"SuperSamplingDenoising.Available", c"SuperSamplingDenoising.FeatureInitResult", c"SuperSamplingDenoising.NeedsUpdatedDriver",
+                    c"RayReconstruction.Available", c"DLSSMode", c"Sharpness", c"PerfQualityValue",
+                ];
+                for name in names {
+                    let by: Vec<String> = [(11, "i32"), (12, "u32"), (14, "f32"), (15, "u64"), (13, "f64"), (8, "pointer")]
+                        .into_iter()
+                        .filter_map(|(n, kind)| get(caps, n, name).map(|v| format!("{kind} {v:#x}")))
+                        .collect();
+                    println!("  {:<42} {}", name.to_string_lossy(), if by.is_empty() { "not there".to_owned() } else { by.join(", ") });
+                }
+                destroy(caps);
+            }
+            let wanted: Option<i32> = std::env::args().nth(2).and_then(|v| v.parse().ok());
+            for (feature, what) in [(1, "DLSS"), (11, "frame generation"), (13, "ray reconstruction")] {
+                if wanted.is_some_and(|w| w != feature) {
+                    continue;
+                }
+                let mut map: Params = std::ptr::null_mut();
+                let result = allocate(&mut map);
+                if result != 1 || map.is_null() {
+                    println!("{what}: no parameter map ({result:#x})");
+                    continue;
+                }
+                for (name, value) in [
+                    (c"CreationNodeMask", 1), (c"VisibilityNodeMask", 1), (c"Width", if feature == 11 { 3840 } else { 1280 }), (c"Height", if feature == 11 { 2160 } else { 720 }),
+                    (c"OutWidth", 3840), (c"OutHeight", 2160), (c"PerfQualityValue", 3), (c"DLSS.Feature.Create.Flags", 0x4b),
+                    (c"DLSSG.BackbufferFormat", 28), (c"DLSSG.InternalWidth", 1280), (c"DLSSG.InternalHeight", 720), (c"DLSSG.DynamicResolution", 0),
+                ] {
+                    set_u32(map, name, value);
+                }
+                let (allocator, list) = gpu.list();
+                list.Reset(&allocator, None).unwrap();
+                let mut handle = std::ptr::null_mut();
+                let result = create(list.as_raw(), feature, map, &mut handle);
+                list.Close().unwrap();
+                gpu.run(&[&list]);
+                gpu.idle();
+                println!("{what} (feature {feature}): made {result:#x}, handle {handle:p}");
+                if !handle.is_null() {
+                    println!("  released {:#x}", release(handle));
+                }
+                destroy(map);
             }
             return;
         }

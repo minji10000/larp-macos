@@ -124,7 +124,7 @@ if [ "${1:-}" = run ]; then
     fi
     # DLSS and DLSS frame generation answered by MetalFX, where this Wine
     # has Apple's NGX core (`env.sh`).
-    larp_metalfx
+    larp_metalfx "$(dirname "$larp")"
     # The game pads, as Wine's HID bus is to take them (`env.sh`).
     larp_pads >&2
     # Metal compiles on every core while the layer makes its pipelines

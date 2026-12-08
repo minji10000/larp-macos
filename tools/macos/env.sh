@@ -207,6 +207,15 @@ larp_retina() {
 # library, which is what the Wine's own `nvngx-on-metalfx.so` is. Nothing of
 # the Wine is changed. Called by `larp.sh` for a run; D3DM_ENABLE_METALFX=0,
 # Apple's switch for it, leaves all of it out.
+#
+# Frame generation is another matter: D3DMetal answers NGX's with MetalFX's
+# frame interpolator only for a program that has a file `nvngx_dlssg.dll`
+# in its folder (it looks through the folder when it starts: the name alone
+# counts, as the sign of a title that ships DLSS frame generation; without
+# it, "Unsupported: Frame interpolation not present on this OS"). The layer
+# is the one that asks NGX for generated frames here, whatever the title
+# ships, so an empty file of that name is put beside larp.exe, `$1` being
+# its folder, where there is none.
 larp_metalfx() {
     [ "${D3DM_ENABLE_METALFX:-1}" != 0 ] || return 0
     lib="$(cd "$(dirname "$WINE")/../lib" 2> /dev/null && pwd)" || return 0
@@ -220,6 +229,9 @@ larp_metalfx() {
         /usr/bin/cmp -s "$core" "$dlls/x86_64-windows/nvngx.dll" || cp -f "$core" "$dlls/x86_64-windows/nvngx.dll"
         [ "$(readlink "$dlls/x86_64-unix/nvngx.so" 2> /dev/null)" = "$shared" ] || ln -sf "$shared" "$dlls/x86_64-unix/nvngx.so"
         export WINEDLLPATH="$dlls${WINEDLLPATH:+:$WINEDLLPATH}"
+    fi
+    if [ -n "${1:-}" ] && [ -d "$1" ] && [ ! -e "$1/nvngx_dlssg.dll" ]; then
+        : > "$1/nvngx_dlssg.dll"
     fi
     export D3DM_ENABLE_METALFX=1
 }
