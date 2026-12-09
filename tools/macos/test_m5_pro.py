@@ -23,12 +23,52 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(values["LARP_TEXTURE_DETAIL"], "full")
                 self.assertEqual(values["LARP_UPSCALER"], "dlss")
 
-    def test_only_fidelity_requests_ray_tracing(self):
+    def test_only_performance_profile_approximates_lighting(self):
         for preset in m5.PRESETS:
             values = m5.settings(preset)
-            expected = "1" if preset == "fidelity" else "0"
+            expected = "0" if preset == "performance" else "1"
             self.assertEqual(values["D3DM_SUPPORT_DXR"], expected)
             self.assertNotEqual(values["D3DM_SUPPORT_DXR"], values["LARP_ALLOW_NO_RT"])
+
+    def test_saved_ray_choice_wins_and_keeps_menu_editable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            menu = state / 'data/title/menu_style.ini'
+            menu.parent.mkdir(parents=True)
+            menu.write_text('display_mode = borderless\nmac_ray_tracing = 0\n')
+            values = m5.ray_settings(m5.settings('balanced'), {}, state)
+            self.assertEqual(values['D3DM_SUPPORT_DXR'], '0')
+            self.assertEqual(values['LARP_ALLOW_NO_RT'], '1')
+            self.assertIn('D3DM_SUPPORT_DXR', values['LARP_SET_BY_LAUNCHER'].split())
+            self.assertEqual(menu.read_text(), 'display_mode = borderless\nmac_ray_tracing = 0\n')
+
+    def test_explicit_ray_choice_wins_and_is_not_marked_menu_editable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            menu = state / 'data/title/menu_style.ini'
+            menu.parent.mkdir(parents=True)
+            menu.write_text('mac_ray_tracing = 0\n')
+            env = {'D3DM_SUPPORT_DXR': '1', 'LARP_SET_BY_LAUNCHER': 'D3DM_SUPPORT_DXR LARP_RT_MISS'}
+            selected = {**m5.settings('performance'), 'D3DM_SUPPORT_DXR': '1'}
+            values = m5.ray_settings(selected, env, state)
+            self.assertEqual(values['D3DM_SUPPORT_DXR'], '1')
+            self.assertEqual(values['LARP_ALLOW_NO_RT'], '0')
+            self.assertEqual(values['LARP_SET_BY_LAUNCHER'], 'LARP_RT_MISS')
+
+    def test_ambiguous_title_preferences_do_not_change_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            for title in ('a', 'b'):
+                menu = state / 'data' / title / 'menu_style.ini'
+                menu.parent.mkdir(parents=True)
+                menu.write_text('mac_ray_tracing = 0\n')
+            values = m5.ray_settings(m5.settings('balanced'), {}, state)
+            self.assertEqual(values['D3DM_SUPPORT_DXR'], '1')
+
+    def test_invalid_ray_override_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, 'must be 0 or 1'):
+                m5.ray_settings({'D3DM_SUPPORT_DXR': 'false'}, {'D3DM_SUPPORT_DXR': 'false'}, Path(tmp))
 
     def test_missing_explicit_wine_does_not_silently_use_another(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -59,6 +99,7 @@ class ProfileTests(unittest.TestCase):
             with mock.patch.object(m5, '__file__', str(root / 'tools/macos/m5-pro.py')), \
                  mock.patch.object(m5.sys, 'argv', ['m5-pro.py', '--launcher-args', *forwarded]), \
                  mock.patch.dict(os.environ, {'WINE': str(wine), 'LARP_DATA_DIR': 'another-runner', 'LARP_RESOLUTION': '1664x936'}, clear=True), \
+                 mock.patch.object(m5.subprocess, 'run', return_value=mock.Mock(returncode=0)) as signed, \
                  mock.patch.object(m5.os, 'execve') as execute, contextlib.redirect_stdout(io.StringIO()):
                 m5.main()
             _, command, environment = execute.call_args.args
@@ -66,6 +107,8 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(environment['WINEPREFIX'], str(state / 'wineprefix'))
             self.assertEqual(environment['LARP_RESOLUTION'], '1664x936')
             self.assertNotIn('LARP_DATA_DIR', environment)
+            signed.assert_called_once_with(['/usr/bin/codesign', '--verify', str(wine_root / 'lib/wine/x86_64-unix/wine')], capture_output=True)
+            self.assertEqual(environment['D3DM_SUPPORT_DXR'], '1')
 
     def test_launcher_rejects_incompatible_benchmark_before_starting(self):
         with mock.patch.object(m5.sys, 'argv', ['m5-pro.py', '--launcher-args', 'run', '--execute', '/a.exe']), \

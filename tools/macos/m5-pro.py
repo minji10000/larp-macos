@@ -10,7 +10,9 @@ import sys
 
 
 PRESETS = {
-    "balanced": ("1920x1080", "quality", "0"),
+    # This title depends on traced light/reflections. RT-off is a visual
+    # approximation, reserved for the explicitly selected performance profile.
+    "balanced": ("1920x1080", "quality", "1"),
     "performance": ("1920x1080", "balanced", "0"),
     "fidelity": ("2560x1440", "quality", "1"),
 }
@@ -45,6 +47,36 @@ def find_wine(root, state, home, explicit=None):
         if os.access(wine, os.X_OK):
             return wine.resolve()
     raise ValueError("No compatible Wine found. Supply --wine /path/to/wine.")
+
+
+def ray_settings(selected, environment, state):
+    """Explicit launch override > saved Mac menu choice > profile default.
+
+    Only use a single title's menu: choosing among several titles' settings
+    without knowing which one is being launched would leak their preferences.
+    This function reads preferences but never rewrites the user's files.
+    """
+    selected = dict(selected)
+    variable = "D3DM_SUPPORT_DXR"
+    markers = environment.get("LARP_SET_BY_LAUNCHER", "").split()
+    markers = [key for key in markers if key != variable]
+    if variable not in environment:
+        menus = list((state / "data").glob("*/menu_style.ini"))
+        if len(menus) == 1:
+            for line in menus[0].read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                key, separator, value = line.partition("=")
+                if separator and key.strip() == "mac_ray_tracing" and value.strip() in ("0", "1"):
+                    selected[variable] = value.strip()
+        # Tell LARP this is a default, so F10 > Mac can change it.
+        markers.append(variable)
+    if selected[variable] not in ("0", "1"):
+        raise ValueError("D3DM_SUPPORT_DXR must be 0 or 1.")
+    selected["LARP_SET_BY_LAUNCHER"] = " ".join(dict.fromkeys(markers))
+    # Derive this from the final RT choice, including caller/menu overrides.
+    selected["LARP_ALLOW_NO_RT"] = environment.get(
+        "LARP_ALLOW_NO_RT", "1" if selected[variable] == "0" else "0"
+    )
+    return selected
 
 
 def main():
@@ -89,11 +121,12 @@ def main():
     env = os.environ.copy()
     # Explicit caller overrides remain available for controlled A/B runs.
     selected = {key: env.get(key, value) for key, value in settings(args.preset).items()}
+    selected = ray_settings(selected, env, state)
     if selected["D3DM_SUPPORT_DXR"] != "0":
         loader = lib / "wine/x86_64-unix/wine"
         checked = subprocess.run(["/usr/bin/codesign", "--verify", str(loader)], capture_output=True)
         if checked.returncode:
-            raise ValueError("Fidelity requires a valid signed Wine loader. Use upstream own-wine.sh on a separate copy first.")
+            raise ValueError("Host ray tracing requires a valid signed Wine loader. Use upstream own-wine.sh on a separate copy first, or explicitly choose D3DM_SUPPORT_DXR=0 for approximate lighting.")
     selected.update(WINE=str(wine), LARP_MACOS_HOME=str(state), WINEPREFIX=str(state / "wineprefix"))
     # Do not inherit another runner's cache/save paths into the isolated run.
     for key in ("LARP_CACHE_DIR", "LARP_DATA_DIR"):
@@ -101,6 +134,10 @@ def main():
     env.update(selected)
     command = ["/bin/sh", str(root / "tools/macos/larp.sh"), *run_args]
     print("Candidate settings; benchmark on this Mac before calling them optimized.", flush=True)
+    if selected["D3DM_SUPPORT_DXR"] == "0":
+        print("Host RT OFF: indirect lighting is approximated and reflection rays miss; this is not equivalent visual quality.", flush=True)
+    else:
+        print("Host RT ON: traced lighting/reflections enabled; compare image quality and frame times in the same scene.", flush=True)
     print(json.dumps(selected, indent=2), flush=True)
     print(shlex.join(command), flush=True)
     if not args.dry_run:

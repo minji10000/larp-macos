@@ -39,15 +39,18 @@ first, or an explicit `WINE=/path/to/wine` for setup.
 ## Settings
 
 Default: 1920×1080 output, MetalFX Quality, full textures, 60 FPS cap,
-generated frames off, host ray tracing off, selective pipeline retention.
-These are candidates, not measured optimal settings. Ray tracing off uses
-upstream's ambient substitute and loses lighting/reflection fidelity.
+generated frames off, host ray tracing on, selective pipeline retention.
+These are candidates, not measured optimal settings. Host RT uses the signed
+Wine loader and can reduce performance. The former RT-off default used an
+ambient substitute and lost lighting/reflection fidelity.
 
 Use the launcher's **Launch Options environment variables** with `LARP_*`
 names to override settings, e.g. `LARP_UPSCALER_SCALE=balanced` for lower
 internal resolution. `LARP_UPSCALER=dlss` selects Apple's MetalFX bridge on
-this runtime. `D3DM_SUPPORT_DXR=1` opts into expensive, experimental ray
-tracing and requires a valid signed Wine loader.
+this runtime. `D3DM_SUPPORT_DXR=0` explicitly selects approximate lighting
+for a performance comparison; `1` selects host RT. With no explicit override,
+F10 > Mac > Host ray tracing can change the choice for the next start. A
+saved choice from the single title takes precedence over the profile default.
 
 Limitations of the VIctory-oriented launcher UI:
 
@@ -69,10 +72,12 @@ Six Python tests passed, including argument quoting, console forwarding,
 state isolation, override precedence, and rejecting the incompatible
 benchmark. Shell syntax checks passed.
 
-All Windows workspace test binaries compiled. Execution of all 16 test
-targets, and the startup smoke test, was blocked by the coding session's
-`wineserver: bind: Operation not permitted` restriction. No gameplay or FPS
-gain has been measured. Full app UI integration is not yet verified.
+All Windows workspace test binaries compiled. The user's normal Terminal
+then ran the workspace suite (1,143 passed, zero failed, 50 ignored) and the
+startup smoke test successfully. The original adapter was published as
+`b15508b` and the launcher started the game. Visual problems remain under
+investigation; no FPS gain is claimed. The updated Python profile has ten
+passing tests and a successful signed-loader dry run.
 
 Run `tools/macos/Validate-Mac.command` from Terminal outside that session
 to run Wine tests and the smoke test. It writes a timestamped log under
