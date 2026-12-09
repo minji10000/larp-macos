@@ -126,6 +126,37 @@ class ProfileTests(unittest.TestCase):
                 m5.main()
             execute.assert_not_called()
 
+    def test_standalone_console_selection_reaches_runner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            title = root / 'title with spaces.exe'
+            title.touch()
+            wine = root / 'wine/bin/wine'
+            (root / 'wine/lib/external/D3DMetal.framework').mkdir(parents=True)
+            core = root / 'wine/lib/wine/x86_64-windows/nvngx-on-metalfx.dll'
+            core.parent.mkdir(parents=True)
+            core.touch()
+            for console in ('series-s', 'series-x'):
+                with self.subTest(console=console), \
+                     mock.patch.object(m5.sys, 'argv', ['m5-pro.py', str(title), '--state-dir', str(root / 'state'), '--preset', 'rt-performance', '--console', console]), \
+                     mock.patch.dict(os.environ, {}, clear=True), \
+                     mock.patch.object(m5, 'find_wine', return_value=wine), \
+                     mock.patch.object(m5.subprocess, 'run', return_value=mock.Mock(returncode=0)), \
+                     mock.patch.object(m5.os, 'execve') as execute, contextlib.redirect_stdout(io.StringIO()):
+                    m5.main()
+                _, command, env = execute.call_args.args
+                self.assertEqual(command[2:], ['run', str(title.resolve()), '--execute', '--console', console])
+                self.assertEqual(env['D3DM_SUPPORT_DXR'], '1')
+                self.assertEqual(env['LARP_RESOLUTION'], '1664x936')
+                self.assertEqual(env['LARP_UPSCALER_SCALE'], 'balanced')
+
+    def test_conflicting_console_sources_fail_before_start(self):
+        with mock.patch.object(m5.sys, 'argv', ['m5-pro.py', '--console', 'series-x', '--launcher-args', 'run', '--console', 'series-s']), \
+             mock.patch.object(m5.os, 'execve') as execute:
+            with self.assertRaisesRegex(ValueError, 'Select Series X/S in Americas Launcher'):
+                m5.main()
+            execute.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

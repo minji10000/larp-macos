@@ -13,6 +13,7 @@ PRESETS = {
     # This title depends on traced light/reflections. RT-off is a visual
     # approximation, reserved for the explicitly selected performance profile.
     "balanced": ("1920x1080", "quality", "1"),
+    "rt-performance": ("1664x936", "balanced", "1"),
     "performance": ("1920x1080", "balanced", "0"),
     "fidelity": ("2560x1440", "quality", "1"),
 }
@@ -83,6 +84,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("title", nargs="?", type=Path, help="Game executable; otherwise read Americas Launcher's GameExe")
     parser.add_argument("--preset", choices=PRESETS, default="balanced")
+    parser.add_argument("--console", choices=("series-x", "series-s"), help="Console profile for standalone runs; default series-x")
     parser.add_argument("--wine", type=Path)
     parser.add_argument("--state-dir", type=Path, help="Dedicated runtime directory outside the source tree")
     parser.add_argument("--dry-run", action="store_true", help="Check paths and print settings without building or launching")
@@ -96,6 +98,8 @@ def main():
     if state == root or root in state.parents:
         raise ValueError("The runtime directory must be outside the source tree.")
     if args.launcher_args is not None:
+        if args.console is not None:
+            raise ValueError("Select Series X/S in Americas Launcher when using --launcher-args; do not also pass --console to the wrapper.")
         if args.title is not None or not args.launcher_args:
             raise ValueError("--launcher-args needs the launcher's arguments and cannot be combined with a title argument.")
         if any(os.environ.get(key) for key in ("VICTORY_BENCH_OUT", "VICTORY_BENCH_EXIT_FRAMES")):
@@ -112,7 +116,7 @@ def main():
         title = title.expanduser().resolve()
         if not title.is_file():
             raise ValueError(f"Game executable does not exist: {title}")
-        run_args = ["run", str(title), "--execute", "--console", "series-x"]
+        run_args = ["run", str(title), "--execute", "--console", args.console or "series-x"]
     wine = find_wine(root, state, home, args.wine or os.environ.get("WINE"))
     lib = wine.parent.parent / "lib"
     for needed in [lib / "external/D3DMetal.framework", lib / "wine/x86_64-windows/nvngx-on-metalfx.dll"]:

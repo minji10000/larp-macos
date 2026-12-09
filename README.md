@@ -1,5 +1,10 @@
 # LarpCity (`larp`)
 
+This fork includes an experimental M5 Pro / Americas Launcher adapter.
+See the [December 9 changes and validation](docs/m5-pro-update-2026-12-09.md)
+for the shader compilation backport, Series S selection and RT-preserving
+performance preset. No measured M5 Pro gameplay speedup is claimed.
+
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)

@@ -30,6 +30,7 @@ change Americas Launcher's configuration or your Mac's power settings.
 | `--preset` | Output | MetalFX mode | Host ray tracing |
 |---|---|---|---|
 | `balanced` (default) | 1920×1080 | Quality, approximately 1280×720 input | On, signed loader required |
+| `rt-performance` | 1664×936 | Balanced | On, signed loader required |
 | `performance` | 1920×1080 | Balanced, approximately 1114×626 input | Off |
 | `fidelity` | 2560×1440 | Quality, approximately 1707×960 input | On, signed loader required |
 

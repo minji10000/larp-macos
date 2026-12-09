@@ -3,4 +3,4 @@
 # runners. It remains LARP: only the launcher's entry-point name is adapted.
 set -eu
 here="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-exec python3 "$here/m5-pro.py" --launcher-args "$@"
+exec python3 "$here/m5-pro.py" --preset "${M5_PRO_PRESET:-balanced}" --launcher-args "$@"
